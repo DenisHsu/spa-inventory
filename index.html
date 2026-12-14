@@ -288,9 +288,12 @@ function openScanner({ title, continuous, onCode }) {
   });
 }
 
-/** 掃一次：優先用 LINE 內建掃描器，失敗再用網頁相機或手動輸入 */
+/**
+ * 掃一次：優先用網頁相機（同一次開啟只詢問一次權限，之後暫停/繼續不再詢問）；
+ * 裝置不支援網頁相機時才改用 LINE 掃描器。
+ */
 async function scanOnce(title) {
-  if (hasLiffScan()) {
+  if (!hasCamera() && hasLiffScan()) {
     try { const r = await liff.scanCodeV2(); return r && r.value ? r.value : null; }
     catch (e) { /* 改用網頁相機 */ }
   }
@@ -303,7 +306,7 @@ async function scanOnce(title) {
  * 不支援 LINE 掃描器時，改用網頁相機持續掃描。
  */
 async function scanContinuous(title, onCode) {
-  if (!hasLiffScan()) return openScanner({ title, continuous: true, onCode });
+  if (hasCamera() || !hasLiffScan()) return openScanner({ title, continuous: true, onCode });
   let stop = false;
   $('flashStop').onclick = () => { stop = true; hideFlash(); };
   for (;;) {
