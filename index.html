@@ -73,6 +73,11 @@
   .label-box img { width: 180px; height: 180px; display: block; margin: 0 auto 6px; image-rendering: pixelated; }
   .label-box .n { font-weight: 700; font-size: 16px; }
   .label-box .c { font-family: ui-monospace, Menlo, monospace; font-size: 15px; }
+  #flash { position: fixed; left: 16px; right: 16px; top: 38%; z-index: 60; border-radius: 18px; padding: 22px 18px;
+    color: #fff; text-align: center; font-size: 22px; font-weight: 800; display: none; box-shadow: 0 8px 24px rgba(0,0,0,.3); }
+  #flash.ok { background: var(--ok); } #flash.err { background: var(--err); } #flash.warn { background: #b7791f; }
+  #flash .sub { font-size: 15px; font-weight: 500; margin-top: 6px; opacity: .95; }
+  #flash button { margin-top: 14px; background: rgba(255,255,255,.25); color: #fff; border: 0; border-radius: 10px; padding: 10px 22px; font-size: 16px; font-weight: 700; }
   .qbar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; background: #fff; border-top: 1px solid var(--line);
     padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); display: none; }
   .qbar .row { max-width: 560px; margin: 0 auto; }
@@ -103,6 +108,7 @@
   </div>
 </div>
 <div id="toast"></div>
+<div id="flash"><div id="flashText"></div><div class="sub" id="flashSub"></div><button id="flashStop" style="display:none">停止掃描</button></div>
 
 <script>
 'use strict';
@@ -138,6 +144,16 @@ function feedback(ok) {
     o.connect(g); g.connect(audioCtx.destination); o.start(); o.stop(audioCtx.currentTime + (ok ? 0.08 : 0.25));
   } catch (e) {}
 }
+
+/** 畫面中央的大提示：type = ok（已刷）/ err（無法辨識）/ warn */
+function flash(type, text, sub, ms) {
+  const f = $('flash');
+  f.className = type; $('flashText').textContent = text; $('flashSub').textContent = sub || '';
+  f.style.display = 'block';
+  clearTimeout(flash._t);
+  if (ms !== 0) flash._t = setTimeout(() => (f.style.display = 'none'), ms || 1300);
+}
+const hideFlash = () => { clearTimeout(flash._t); $('flash').style.display = 'none'; $('flashStop').style.display = 'none'; };
 
 // 錯誤代碼對應的補充說明（伺服器訊息本身已是中文）
 const HINT = {
@@ -205,6 +221,12 @@ function normalize(raw) {
   return /^[A-Z]{2,4}-\d{3,}$/.test(s) ? s : null;
 }
 const localProduct = id => S.byId[id] || null;
+/** 掃描或輸入內容轉成商品ID；無法辨識時顯示紅色提示並回傳 null */
+function resolveScan(raw) {
+  const id = normalize(raw);
+  if (!id) { feedback(false); flash('err', '無法辨識', '不是本系統的商品 QR Code，或商品ID格式不正確（例如 AE-001）', 2200); }
+  return id;
+}
 function patchLocal(id, patch) { const p = localProduct(id); if (p) Object.assign(p, patch); }
 
 // ─────────────── 掃描 ───────────────
@@ -217,8 +239,19 @@ function cooled(code) {
 const hasLiffScan = () => !S.dev && window.liff && liff.isApiAvailable && liff.isApiAvailable('scanCodeV2');
 const hasCamera = () => !!(window.Html5Qrcode && navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
 
-let qr = null;
-async function stopCamera() { if (qr) { try { await qr.stop(); } catch (e) {} try { qr.clear(); } catch (e) {} qr = null; } }
+let qr = null, qrRunning = false, onDecode = null;
+/** 關閉掃描畫面時只暫停相機，同一次開啟 LIFF 期間不會再詢問相機權限 */
+function pauseCamera() { if (qr && qrRunning) { try { qr.pause(true); } catch (e) {} } }
+async function stopCamera() { if (qr) { try { await qr.stop(); } catch (e) {} try { qr.clear(); } catch (e) {} } qr = null; qrRunning = false; }
+document.addEventListener('visibilitychange', () => { if (document.hidden) stopCamera(); }); // 離開 LINE 時釋放相機
+async function startCamera() {
+  if (qr && qrRunning) { try { qr.resume(); } catch (e) {} return true; }
+  qr = new Html5Qrcode('reader', { verbose: false });
+  try {
+    await qr.start({ facingMode: 'environment' }, { fps: 10, qrbox: { width: 240, height: 240 } }, t => onDecode && onDecode(t), () => {});
+    qrRunning = true; return true;
+  } catch (e) { qr = null; return false; }
+}
 
 /**
  * 開啟掃描畫面。continuous=true 時持續掃描直到按「完成」，每掃到一個呼叫 onCode。
@@ -229,21 +262,29 @@ function openScanner({ title, continuous, onCode }) {
     $('scanTitle').textContent = title || '掃描 QR Code';
     $('scanMsg').textContent = ''; $('scanLast').textContent = ''; $('scanManual').value = '';
     $('scanner').style.display = 'flex';
-    let done = false;
-    const finish = async v => { if (done) return; done = true; await stopCamera(); $('scanner').style.display = 'none'; resolve(v); };
-    const handle = text => {
-      if (!cooled(String(text).trim().toUpperCase())) return;
-      if (continuous) { const msg = onCode(text); if (msg) $('scanLast').textContent = msg; }
-      else finish(text);
+    let done = false, idle = null;
+    const armIdle = () => { // 一段時間都沒辨識到 QR，提示使用者
+      clearTimeout(idle);
+      idle = setTimeout(() => { if (!done) $('scanMsg').textContent = '無法辨識：請把 QR Code 放進框內、靠近一點或補光，也可以手動輸入'; }, 6000);
+    };
+    const finish = v => { if (done) return; done = true; clearTimeout(idle); onDecode = null; pauseCamera(); $('scanner').style.display = 'none'; resolve(v); };
+    const show = r => {
+      if (!r) return;
+      $('scanLast').textContent = (r.ok ? '' : '✗ ') + r.msg;
+      flash(r.ok ? 'ok' : 'err', r.ok ? '✓ 已刷' : '無法辨識', r.msg);
+    };
+    onDecode = text => {
+      const key = String(text).trim().toUpperCase();
+      if (!cooled(key)) return; // 同一個 QR 一直在鏡頭前，3 秒內不重複計算
+      $('scanMsg').textContent = ''; armIdle();
+      if (continuous) show(onCode(text)); else finish(text);
     };
     $('scanClose').onclick = () => finish(null);
     $('scanManualBtn').onclick = () => { const v = $('scanManual').value.trim(); if (!v) return; $('scanManual').value = '';
-      if (continuous) { lastScan[v.toUpperCase()] = 0; const msg = onCode(v); if (msg) $('scanLast').textContent = msg; } else finish(v); };
+      if (continuous) show(onCode(v)); else finish(v); };
     $('scanManual').onkeydown = e => { if (e.key === 'Enter') $('scanManualBtn').onclick(); };
     if (!hasCamera()) { $('scanMsg').textContent = '這台裝置無法開啟網頁相機，請手動輸入商品ID'; return; }
-    qr = new Html5Qrcode('reader', { verbose: false });
-    qr.start({ facingMode: 'environment' }, { fps: 10, qrbox: { width: 240, height: 240 } }, handle, () => {})
-      .catch(() => { $('scanMsg').textContent = '無法開啟相機（請允許相機權限），或改用手動輸入'; });
+    startCamera().then(ok => { if (!ok) $('scanMsg').textContent = '無法開啟相機（請允許相機權限），或改用手動輸入'; else armIdle(); });
   });
 }
 
@@ -256,15 +297,30 @@ async function scanOnce(title) {
   return openScanner({ title, continuous: false });
 }
 
-/** 連續掃描（銷貨）：有網頁相機就留在相機畫面連掃；沒有就重複開 LINE 掃描器 */
+/**
+ * 連續掃描（銷貨）：優先用 LINE 內建掃描器（不用每次詢問相機權限），
+ * 每掃到一個就在畫面中央提示約 1 秒，再自動重新打開掃描器；按「停止掃描」或在掃描器按返回就結束。
+ * 不支援 LINE 掃描器時，改用網頁相機持續掃描。
+ */
 async function scanContinuous(title, onCode) {
-  if (hasCamera() || !hasLiffScan()) return openScanner({ title, continuous: true, onCode });
+  if (!hasLiffScan()) return openScanner({ title, continuous: true, onCode });
+  let stop = false;
+  $('flashStop').onclick = () => { stop = true; hideFlash(); };
   for (;;) {
     let r;
     try { r = await liff.scanCodeV2(); } catch (e) { break; }
-    if (!r || !r.value) break;
-    if (cooled(String(r.value).trim().toUpperCase())) { const msg = onCode(r.value); if (msg) toast(msg, 'ok', 1200); }
+    if (!r || !r.value) break; // 使用者關閉掃描器
+    const key = String(r.value).trim().toUpperCase();
+    let res;
+    if (!cooled(key)) res = { ok: false, warn: true, msg: '剛刷過這個商品，3 秒內不重複計算' };
+    else res = onCode(r.value);
+    $('flashStop').style.display = 'inline-block';
+    flash(res.ok ? 'ok' : res.warn ? 'warn' : 'err', res.ok ? '✓ 已刷' : res.warn ? '已略過' : '無法辨識', res.msg, 0);
+    await sleep(res.ok ? 1000 : 1800);
+    if (stop) break;
+    hideFlash();
   }
+  hideFlash();
 }
 
 // ─────────────── 背景送出佇列（銷貨） ───────────────
@@ -376,20 +432,20 @@ function viewSale() {
     '<div class="card"><h3>送出紀錄</h3><div id="queueList">' + queueHtml() + '</div></div>');
   renderCart();
   $('scanBtn').onclick = () => scanContinuous('銷貨：連續掃描', addToCart).then(renderCart);
-  $('addBtn').onclick = () => { const v = $('manual').value; $('manual').value = ''; const m = addToCart(v); if (m) toast(m, m.indexOf('找不到') >= 0 || m.indexOf('格式') >= 0 ? 'err' : 'ok'); renderCart(); };
+  $('addBtn').onclick = () => { const v = $('manual').value; if (!v.trim()) return; $('manual').value = ''; const r = addToCart(v); toast((r.ok ? '✓ 已加入 ' : '') + r.msg, r.ok ? 'ok' : 'err'); renderCart(); };
   $('manual').onkeydown = e => { if (e.key === 'Enter') $('addBtn').onclick(); };
   $('submitBtn').onclick = submitCart;
 }
 function addToCart(raw) {
   const id = normalize(raw);
-  if (!id) { feedback(false); return '格式不正確：' + raw; }
+  if (!id) { feedback(false); return { ok: false, msg: '不是本系統的商品 QR Code' + (String(raw).length < 40 ? '（' + raw + '）' : '') }; }
   const p = localProduct(id);
-  if (!p) { feedback(false); return '找不到商品 ' + id + '（新商品請回首頁重新整理）'; }
+  if (!p) { feedback(false); return { ok: false, msg: '找不到商品 ' + id + '（新商品請回首頁重新整理）' }; }
   const line = S.cart.find(l => l.productId === id);
   if (line) line.quantity++; else S.cart.push({ productId: id, name: p.name, unit: p.unit, quantity: 1 });
   feedback(true); renderCart();
   const q = (line || S.cart[S.cart.length - 1]).quantity;
-  return '✓ ' + p.name + ' × ' + q + (p.lockedBy ? '（注意：' + p.lockedBy + ' 盤點中）' : '');
+  return { ok: true, msg: p.name + ' × ' + q + (p.lockedBy ? '（注意：' + p.lockedBy + ' 盤點中）' : '') };
 }
 function renderCart() {
   const el = $('cart'); if (!el) return;
@@ -420,8 +476,9 @@ function submitCart() {
 function viewPurchase(prefill) {
   V('<div class="card"><button class="btn" id="scanBtn">📷 掃描商品</button>' +
     '<div class="row" style="margin-top:10px"><input id="manual" class="grow" placeholder="輸入商品ID" autocapitalize="characters"><button class="btn small" id="goBtn">查詢</button></div></div><div id="pane"></div>');
-  const pick = raw => { const id = normalize(raw); if (!id) return toast('格式不正確', 'err');
-    const p = localProduct(id); if (!p) { feedback(false); return toast('找不到商品 ' + id, 'err'); } feedback(true); purchaseForm(p); };
+  const pick = raw => { const id = resolveScan(raw); if (!id) return;
+    const p = localProduct(id); if (!p) { feedback(false); return flash('err', '找不到商品', id + '（新商品請回首頁重新整理）', 2200); }
+    flash('ok', '✓ 已刷', p.name); purchaseForm(p); };
   $('scanBtn').onclick = async () => { const v = await scanOnce('進貨：掃描商品'); if (v) pick(v); };
   $('goBtn').onclick = () => pick($('manual').value);
   $('manual').onkeydown = e => { if (e.key === 'Enter') $('goBtn').onclick(); };
@@ -469,12 +526,12 @@ function viewStocktake() {
   V('<div class="card"><div class="muted">批次：' + h(b.name) + '（' + h(b.batchId) + '）</div><button class="btn" id="scanBtn">📷 掃描要盤點的商品</button>' +
     '<div class="row" style="margin-top:10px"><input id="manual" class="grow" placeholder="輸入商品ID" autocapitalize="characters"><button class="btn small" id="goBtn">開始</button></div></div><div id="pane"></div>');
   const start = async raw => {
-    const id = normalize(raw); if (!id) return toast('格式不正確', 'err');
+    const id = resolveScan(raw); if (!id) return;
     const p = localProduct(id) || { productId: id, name: id, unit: '' };
     $('pane').innerHTML = '<div class="card center"><div class="spinner"></div><div class="muted">確認 ' + h(p.name) + ' 是否有人盤點中…</div></div>';
     const r = await api('stocktakeStart', { qrCode: 'SPA-' + id }, { requestId: uid() });
     if (!r.ok) { feedback(false); return stocktakeBlocked(r, p); }
-    feedback(true); stocktakeForm(r.data);
+    feedback(true); flash('ok', '✓ 已刷', r.data.name); stocktakeForm(r.data);
   };
   $('scanBtn').onclick = async () => { const v = await scanOnce('盤點：掃描商品'); if (v) start(v); };
   $('goBtn').onclick = () => start($('manual').value);
@@ -529,7 +586,7 @@ function viewStock() {
   V('<div class="card"><button class="btn" id="scanBtn">📷 掃描商品</button>' +
     '<div class="row" style="margin-top:10px"><input id="manual" class="grow" placeholder="輸入商品ID，例如 AE-001" autocapitalize="characters"><button class="btn small" id="goBtn">查詢</button></div></div><div id="pane"></div>');
   const q = async raw => {
-    const id = normalize(raw); if (!id) { feedback(false); return toast('商品ID格式不正確，例如 AE-001', 'err'); }
+    const id = resolveScan(raw); if (!id) return;
     const p = localProduct(id);
     $('pane').innerHTML = p ? stockCard(p, true) : '<div class="card center"><div class="spinner"></div></div>';
     const r = await api('stockQuery', { productId: id });
