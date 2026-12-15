@@ -327,13 +327,23 @@ document.addEventListener('click', e => {
   else if (a === 'retry') retryQ(arg);
   else if (a === 'drop') dropQ(arg);
   else if (a === 'print') window.print();
+  else if (a === 'ctab') { CUST.tab = arg; viewCust(); }
+  else if (a === 'cdetail') custDetail(arg);
+  else if (a === 'cedit') { if (CUST.current) custForm(CUST.current); }
+  else if (a === 'chist') { CUST.tab = 'history'; viewCust(); custHistory(arg); }
+  else if (a === 'cdl') { if (CUST.current) downloadCustomerQr(CUST.current); }
+  else if (a === 'pqr') productQrBox();
+  else if (a === 'pdl') { const d = S.curProduct; if (d) downloadLabel(d.qrCode || 'SPA-' + d.productId, d.productId, d.name, d.spec); }
+  else if (a === 'regen') regenQr(arg);
   else if (a === 'qty') { const [i, d] = arg.split(':').map(Number); cartQty(i, d); }
 });
 document.addEventListener('change', e => { const el = e.target.closest('[data-cart]'); if (el) cartSet(Number(el.dataset.cart), el.value); });
 
 // ─────────────── 路由 ───────────────
-const TITLES = { home: '芙洛雅 進銷存', sale: '銷貨', purchase: '進貨', stocktake: '盤點', stock: '查庫存', new: '新增商品', customer: '客戶消費紀錄' };
+const TITLES = { home: '芙洛雅 進銷存', sale: '銷貨', purchase: '進貨', stocktake: '盤點', stock: '查庫存', new: '新增商品', cust: '客戶管理' };
 function go(mode) {
+  if (mode === 'cust' && S.mode !== 'cust') CUST.tab = 'list';
+  if (mode === 'customer') { mode = 'cust'; CUST.tab = 'history'; } // 舊連結（客戶紀錄）導到客戶管理
   S.mode = TITLES[mode] ? mode : 'home';
   const p = new URLSearchParams(location.search);
   p.set('mode', S.mode); p.delete('liff.state');
@@ -341,7 +351,7 @@ function go(mode) {
   $('title').textContent = TITLES[S.mode];
   $('homeBtn').style.display = S.mode === 'home' ? 'none' : 'inline-block';
   window.scrollTo(0, 0);
-  ({ home: viewHome, sale: viewSale, purchase: viewPurchase, stocktake: viewStocktake, stock: viewStock, new: viewNew, customer: viewCustomer })[S.mode]();
+  ({ home: viewHome, sale: viewSale, purchase: viewPurchase, stocktake: viewStocktake, stock: viewStock, new: viewNew, cust: () => viewCust() })[S.mode]();
   renderQbar();
 }
 $('homeBtn').onclick = () => go('home');
@@ -351,7 +361,7 @@ const V = html => ($('view').innerHTML = html);
 function viewHome() {
   const items = [
     ['sale', '🛒', '銷貨', can('銷貨')], ['purchase', '📦', '進貨', can('進貨')], ['stocktake', '📋', '盤點', can('盤點')],
-    ['stock', '🔍', '查庫存', true], ['customer', '👤', '客戶紀錄', can('查詢客戶紀錄')], ['new', '➕', '新增商品', can('新增商品')],
+    ['stock', '🔍', '查庫存', true], ['cust', '👥', '客戶管理', canCustList()], ['new', '➕', '新增商品', can('新增商品')],
   ].filter(x => x[3]);
   const batch = S.me.activeBatch;
   V('<div class="menu">' + items.map(x => '<button data-act="go" data-arg="' + x[0] + '"><span>' + x[1] + '</span>' + x[2] + '</button>').join('') + '</div>' +
@@ -574,6 +584,7 @@ function viewStock() {
     if (!r.ok) { feedback(false); $('pane').innerHTML = '<div class="alert err">' + h(errText(r)) + '</div>'; return; }
     feedback(true);
     if (p) patchLocal(id, { stock: r.data.stock, level: r.data.level });
+    S.curProduct = r.data;
     $('pane').innerHTML = stockCard(r.data, false);
   };
   $('scanBtn').onclick = async () => { const v = await scanOnce('查庫存：掃描商品'); if (v) q(v); };
@@ -596,14 +607,196 @@ function stockCard(d, cached) {
       (t.change > 0 ? '+' : '') + h(t.change) + '<div class="muted">' + h(t.time) + ' · ' + h(t.by) + '</div></div>' +
       (t.status === '已沖銷' ? '<span class="badge b-err">已沖銷</span>' : '') + '</div></div>').join('') : '<div class="muted">沒有異動</div>') + '</div>';
   }
+  if (!cached && d.productId) html += '<div class="card" id="pqrBox"><button class="btn secondary" data-act="pqr" style="margin-top:0">🏷️ QR Code 標籤（遺失可重新下載／產生）</button></div>';
   return html;
+}
+/** 查庫存頁：顯示商品 QR 標籤，可下載、列印、重新存到雲端硬碟 */
+function productQrBox() {
+  const d = S.curProduct; if (!d) return;
+  const code = d.qrCode || 'SPA-' + d.productId;
+  $('pqrBox').innerHTML = '<h3>QR Code 標籤</h3><div class="center"><div id="print-area"><div class="label-box"><img src="' + qrDataUrl(code) + '" alt="商品 QR Code">' +
+    '<div class="n">' + h(d.name) + '</div><div class="c">' + h(d.productId) + (d.spec ? ' · ' + h(d.spec) : '') + '</div></div></div>' +
+    '<div class="muted" style="margin-top:8px">QR 內容固定為 ' + h(code) + '，重印的標籤和舊標籤都能掃</div></div>' +
+    qrSavedLine(d.qrSaved) +
+    '<button class="btn" data-act="pdl">⬇️ 下載標籤圖片</button><button class="btn secondary" data-act="print">列印</button>' +
+    (can('新增商品') ? '<button class="btn secondary" data-act="regen" data-arg="product">🔄 重新產生並存到雲端硬碟</button>' : '');
+}
+const qrSavedLine = saved => '<div class="kv" style="margin-top:8px;text-align:left"><div class="k">雲端硬碟</div><div class="v" id="qrStatus">' +
+  (saved ? '✓ 已存檔' : '<span style="color:var(--warn)">尚未存檔（系統會自動補上，也可以按下方重新產生）</span>') + '</div></div>';
+/** 重新產生 QR 圖檔：存一份新的 PNG 到雲端硬碟，舊檔移到垃圾桶；QR 內容不變 */
+async function regenQr(kind) {
+  const d = kind === 'product' ? S.curProduct : CUST.current; if (!d) return;
+  const id = kind === 'product' ? d.productId : d.customerId;
+  const btn = document.querySelector('[data-act=regen]'); if (btn) { btn.disabled = true; btn.textContent = '產生中…'; }
+  const r = await api('regenerateQr', { kind, id }, { requestId: uid() });
+  if (btn) { btn.disabled = false; btn.textContent = '🔄 重新產生並存到雲端硬碟'; }
+  if (!r.ok) { feedback(false); return toast(errText(r), 'err', 4000); }
+  feedback(true);
+  d.qrSaved = !!r.data.qrSaved;
+  const st = $('qrStatus');
+  if (st) st.innerHTML = r.data.qrSaved ? '✓ 已重新產生（' + h((r.data.savedAt || '').slice(11)) + '），舊檔已移到垃圾桶' : '<span style="color:var(--warn)">已排入產生，稍後會自動存檔</span>';
+  toast(r.data.qrSaved ? '✓ 已重新產生 QR Code 並存到雲端硬碟' : '已送出，稍後會自動存檔', 'ok');
 }
 
 // ─────────────── 客戶消費紀錄 ───────────────
-function viewCustomer() {
-  if (!can('查詢客戶紀錄')) return V('<div class="alert err">沒有「查詢客戶紀錄」權限</div>');
-  V('<div class="card"><button class="btn" id="cscan" style="margin-top:0">📷 掃描客戶 QR Code</button>' +
-    '<div class="row" style="margin-top:10px"><input id="cid" class="grow" placeholder="或輸入客戶ID，例如 C0001" autocapitalize="characters" maxlength="40"><button class="btn small" id="goBtn">查詢</button></div></div><div id="pane"></div>');
+// ─────────────── 客戶管理（列表搜尋、新增、修改、QR Code、消費紀錄） ───────────────
+const canCustList = () => can('客戶管理') || can('查詢客戶紀錄');
+const fmtPhone = p => { const s = String(p || ''); return /^09\d{8}$/.test(s) ? s.slice(0, 4) + '-' + s.slice(4, 7) + '-' + s.slice(7) : s; };
+const cleanPhone = v => String(v || '').replace(/[\s\-().]/g, '');
+const PHONE_RE = /^\+?\d{6,15}$/;
+const CUST = { tab: 'list', q: '', status: 'all', current: null };
+
+function viewCust(tab) {
+  if (!canCustList()) return V('<div class="alert err">沒有「客戶管理」或「查詢客戶紀錄」權限</div>');
+  if (tab) CUST.tab = tab;
+  if (CUST.tab === 'new' && !can('客戶管理')) CUST.tab = 'list';
+  const tabs = [['list', '客戶列表'], can('客戶管理') ? ['new', '新增客戶'] : null, ['history', '消費紀錄']].filter(Boolean);
+  V('<div class="tabs">' + tabs.map(t => '<button data-act="ctab" data-arg="' + t[0] + '"' + (CUST.tab === t[0] ? ' class="on"' : '') + '>' + t[1] + '</button>').join('') + '</div><div id="cpane"></div>');
+  ({ list: custList, new: () => custForm(null), history: () => custHistory(null) })[CUST.tab]();
+}
+const cpane = html => ($('cpane').innerHTML = html);
+
+/** 列表：電話（部分號碼）或姓名（包含；可用 % _ 萬用字元）；也可掃客戶 QR 直接開啟 */
+function custList() {
+  cpane('<div class="card"><div class="row"><input id="cq" class="grow" maxlength="50" placeholder="電話或姓名，例如 0912、王%美" value="' + h(CUST.q) + '" enterkeyhint="search">' +
+    '<button class="btn small" id="cgo">搜尋</button></div>' +
+    '<div class="row" style="margin-top:10px"><select id="cst" class="grow">' +
+    [['all', '全部客戶'], ['active', '只看啟用'], ['disabled', '只看停用']].map(o => '<option value="' + o[0] + '"' + (CUST.status === o[0] ? ' selected' : '') + '>' + o[1] + '</option>').join('') +
+    '</select><button class="btn small secondary" id="cscan">📷 掃 QR</button></div>' +
+    '<div class="muted" style="margin-top:8px">輸入數字查電話；輸入文字查姓名（% 代表任意字、_ 代表一個字）</div></div><div id="cres"></div>');
+  const run = async () => {
+    CUST.q = $('cq').value.trim(); CUST.status = $('cst').value;
+    $('cres').innerHTML = '<div class="card center"><div class="spinner"></div></div>';
+    const r = await api('customerList', { q: CUST.q, status: CUST.status });
+    if (!r.ok) { $('cres').innerHTML = '<div class="alert err">' + h(errText(r)) + '</div>'; return; }
+    const d = r.data;
+    if (!d.items.length) { $('cres').innerHTML = '<div class="card center muted">' + (CUST.q ? '找不到符合「' + h(CUST.q) + '」的客戶' : '還沒有客戶資料') + '</div>'; return; }
+    $('cres').innerHTML = '<div class="card"><div class="muted" style="margin-bottom:4px">' + (d.by === 'phone' ? '電話含「' + h(CUST.q) + '」' : d.by === 'name' ? '姓名符合「' + h(CUST.q) + '」' : '最新建立') +
+      '：' + d.total + ' 位' + (d.truncated ? '（只顯示前 50 位，請輸入更精確的條件）' : '') + '</div>' +
+      d.items.map(c => '<button class="cust-item' + (c.active ? '' : ' off') + '" data-act="cdetail" data-arg="' + h(c.customerId) + '">' +
+        '<div class="av">' + h(c.name.slice(0, 1) || '?') + '</div><div class="grow" style="flex:1;min-width:0"><b>' + h(c.name) + '</b> ' +
+        (c.active ? '' : '<span class="badge b-err">停用</span>') + '<div class="muted">' + h(c.customerId) + ' · ' + h(fmtPhone(c.phone) || '無電話') + '</div></div>' +
+        '<span class="chev">›</span></button>').join('') + '</div>';
+    CUST.items = d.items;
+  };
+  $('cgo').onclick = run;
+  $('cq').onkeydown = e => { if (e.key === 'Enter') run(); };
+  $('cst').onchange = run;
+  $('cscan').onclick = async () => {
+    const v = await scanOnce('掃描客戶 QR Code', '或輸入客戶ID，例如 C0001'); if (!v) return;
+    const p = parseCustomer(v);
+    if (p.error) { feedback(false); return flash('err', '客戶無法辨識', p.error, 2400); }
+    feedback(true); custDetail(p.id);
+  };
+  run();
+}
+
+async function custDetail(id) {
+  cpane('<div class="card center"><div class="spinner"></div></div>');
+  const r = await api('customerGet', { customerId: id });
+  if (!r.ok) { cpane('<div class="alert err">' + h(errText(r)) + '</div><button class="btn secondary" data-act="ctab" data-arg="list">回客戶列表</button>'); return; }
+  const c = CUST.current = r.data;
+  cpane('<div class="card"><div class="row"><div class="grow"><div style="font-size:22px;font-weight:800">' + h(c.name) + '</div>' +
+    '<div class="muted">' + h(c.customerId) + '</div></div>' + (c.active ? '<span class="badge b-ok">啟用中</span>' : '<span class="badge b-err">已停用</span>') + '</div>' +
+    '<div style="margin-top:10px"><div class="kv"><div class="k">電話</div><div class="v">' + h(fmtPhone(c.phone) || '—') + (c.phoneMasked ? ' <span class="muted">(部分隱藏)</span>' : '') + '</div></div>' +
+    '<div class="kv"><div class="k">建立時間</div><div class="v">' + h(c.createdAt || '—') + '</div></div>' +
+    (c.updatedAt ? '<div class="kv"><div class="k">最後修改</div><div class="v">' + h(c.updatedAt) + ' ' + h(c.updatedBy) + '</div></div>' : '') +
+
+    (c.problem ? '<div class="kv"><div class="k">檢查結果</div><div class="v" style="color:var(--err)">' + h(c.problem) + '</div></div>' : '') + '</div></div>' +
+    custQrCard(c) +
+    '<div class="card">' + (can('客戶管理') ? '<button class="btn" data-act="cedit" style="margin-top:0">✏️ 修改客戶資料</button>' : '') +
+    '<button class="btn secondary" data-act="chist" data-arg="' + h(c.customerId) + '"' + (can('客戶管理') ? '' : ' style="margin-top:0"') + '>🧾 消費紀錄</button>' +
+    '<button class="btn secondary" data-act="ctab" data-arg="list">回客戶列表</button></div>');
+}
+
+function custQrCard(c) {
+  return '<div class="card center"><div id="print-area"><div class="label-box"><img src="' + qrDataUrl(c.qrCode || CUSTOMER_QR_PREFIX + c.customerId) + '" alt="客戶 QR Code">' +
+    '<div class="n">' + h(c.name) + '</div><div class="c">' + h(c.customerId) + '</div></div></div>' +
+    '<div class="muted" style="margin-top:8px">也可以長按圖片儲存</div>' +
+    qrSavedLine(c.qrSaved) +
+    '<button class="btn" data-act="cdl">⬇️ 下載 QR Code</button><button class="btn secondary" data-act="print">列印</button>' +
+    (can('客戶管理') ? '<button class="btn secondary" data-act="regen" data-arg="customer">🔄 重新產生並存到雲端硬碟</button>' : '') + '</div>';
+}
+
+/** 新增（c=null）或修改客戶 */
+function custForm(c) {
+  const edit = !!c;
+  if (!can('客戶管理')) return cpane('<div class="alert err">沒有「客戶管理」權限</div>');
+  const requestId = uid();
+  cpane('<div class="card">' + (edit ? '<div class="muted">客戶ID</div><div style="font-size:20px;font-weight:800">' + h(c.customerId) + '</div><div class="muted">客戶ID 與 QR Code 不會改變</div>' : '') +
+    '<label class="f">姓名 <b style="color:var(--err)">*</b></label><input id="cn" maxlength="50" autocomplete="off" value="' + h(edit ? c.name : '') + '">' +
+    '<label class="f">電話 <b style="color:var(--err)">*</b></label><input id="cp" type="tel" inputmode="tel" maxlength="20" autocomplete="off" placeholder="例如 0912-345-678" value="' + h(edit ? fmtPhone(c.phone) : '') + '">' +
+    '<label class="switch"><span>啟用<div class="muted" id="caText">' + ((edit ? c.active : true) ? '可以用於銷貨' : '停用中：不能用於銷貨') + '</div></span><input id="ca" type="checkbox"' + ((edit ? c.active : true) ? ' checked' : '') + '></label>' +
+    '<div id="cerr"></div>' +
+    '<button class="btn" id="csave">' + (edit ? '儲存修改' : '建立客戶並產生 QR Code') + '</button>' +
+    (edit ? '<button class="btn secondary" data-act="cdetail" data-arg="' + h(c.customerId) + '">取消</button>' : '') + '</div>');
+  $('ca').onchange = () => { $('caText').textContent = $('ca').checked ? '可以用於銷貨' : '停用中：不能用於銷貨'; };
+  const save = async allowDup => {
+    const name = $('cn').value.replace(/\s+/g, ' ').trim(), phone = cleanPhone($('cp').value), active = $('ca').checked;
+    $('cerr').innerHTML = '';
+    if (!name) return showErr('請輸入姓名');
+    if (!PHONE_RE.test(phone)) return showErr('電話格式不正確（6～15 位數字，可用 - 或空白分隔）');
+    const body = edit ? { customerId: c.customerId } : {};
+    if (!edit || name !== c.name) body.name = name;
+    if (!edit || phone !== c.phone) body.phone = phone;
+    if (!edit || active !== c.active) body.active = active;
+    if (edit && Object.keys(body).length === 1) return toast('沒有變更', 'info');
+    if (allowDup) body.allowDuplicatePhone = true;
+    $('csave').disabled = true; $('csave').textContent = '儲存中…';
+    const r = await api(edit ? 'customerUpdate' : 'customerCreate', body, { requestId: allowDup ? uid() : requestId });
+    $('csave').disabled = false; $('csave').textContent = edit ? '儲存修改' : '建立客戶並產生 QR Code';
+    if (!r.ok) {
+      if (r.code === 'DUPLICATE_PHONE') {
+        $('cerr').innerHTML = '<div class="alert warn" style="margin-top:12px">' + h(r.message) + '<br><span style="font-weight:400">如果是家人共用同一支電話，可以繼續' + (edit ? '儲存' : '建立') + '。</span>' +
+          '<div style="margin-top:10px"><button class="btn small" id="cdup">仍要' + (edit ? '儲存' : '建立') + '</button></div></div>';
+        $('cdup').onclick = () => save(true);
+        return;
+      }
+      return showErr(errText(r));
+    }
+    feedback(true);
+    if (edit) {
+      toast(r.data.changed && r.data.changed.length ? '✓ 已更新：' + r.data.changed.join('、') : '沒有變更', 'ok');
+      custDetail(c.customerId);
+    } else custCreated(r.data);
+  };
+  const showErr = m => { feedback(false); $('cerr').innerHTML = '<div class="alert err" style="margin-top:12px">' + h(m) + '</div>'; };
+  $('csave').onclick = () => save(false);
+  if (!edit) $('cn').focus();
+}
+
+function custCreated(c) {
+  CUST.current = c;
+  cpane('<div class="alert ok">✓ 已建立客戶 ' + h(c.customerId) + ' ' + h(c.name) + (c.duplicate ? '<br><span style="font-weight:400">（剛才已建立過，沒有重複新增）</span>' : '') +
+    '<br><span style="font-weight:400">' + (c.qrSaved ? 'QR Code 已存到雲端硬碟「客戶QRCode」資料夾' : 'QR Code 稍後會自動存到雲端硬碟') + '</span></div>' +
+    custQrCard(c) +
+    '<div class="card"><button class="btn secondary" data-act="cdetail" data-arg="' + h(c.customerId) + '" style="margin-top:0">查看客戶資料</button>' +
+    '<button class="btn secondary" data-act="ctab" data-arg="new">再新增一位</button></div>');
+}
+
+/** 下載客戶 QR：QR + 姓名 + 客戶ID 的 PNG */
+function downloadCustomerQr(c) {
+  const img = new Image();
+  img.onload = () => {
+    const cv = document.createElement('canvas'); cv.width = 600; cv.height = 720;
+    const g = cv.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, cv.width, cv.height);
+    g.imageSmoothingEnabled = false; g.drawImage(img, 60, 40, 480, 480);
+    g.fillStyle = '#000'; g.textAlign = 'center';
+    g.font = 'bold 40px sans-serif'; g.fillText(String(c.name).slice(0, 14), 300, 590);
+    g.font = '34px monospace'; g.fillText(c.customerId, 300, 645);
+    g.font = '22px sans-serif'; g.fillStyle = '#555'; g.fillText('芙洛雅 會員', 300, 690);
+    const a = document.createElement('a'); a.href = cv.toDataURL('image/png');
+    a.download = (c.customerId + ' ' + c.name).replace(/[\\/:*?"<>|#%&{}$!'@+`=]/g, ' ').trim() + '.png'; a.click();
+    toast('已下載 QR Code（若沒有反應，請長按圖片儲存）', 'ok');
+  };
+  img.src = qrDataUrl(c.qrCode || CUSTOMER_QR_PREFIX + c.customerId, 10);
+}
+
+/** 消費紀錄：掃客戶 QR 或輸入客戶ID；從客戶資料頁進來時直接帶入 */
+function custHistory(prefill) {
+  cpane('<div class="card"><button class="btn" id="hscan" style="margin-top:0">📷 掃描客戶 QR Code</button>' +
+    '<div class="row" style="margin-top:10px"><input id="cid" class="grow" placeholder="或輸入客戶ID，例如 C0001" autocapitalize="characters" maxlength="40"><button class="btn small" id="hgo">查詢</button></div></div><div id="pane"></div>');
   const q = async raw => {
     const p = parseCustomer(raw == null ? $('cid').value : raw);
     if (p.error) { feedback(false); return flash('err', '客戶無法辨識', p.error, 2400); }
@@ -623,9 +816,10 @@ function viewCustomer() {
       '<div class="card"><h3>最近購買明細</h3>' + d.recent.map(l => '<div class="line"><div class="row"><div class="grow">' + h(l.name) + ' × ' + h(l.quantity) +
         '<div class="muted">' + h(l.time) + ' · ' + h(l.by) + '</div></div></div></div>').join('') + '</div>';
   };
-  $('goBtn').onclick = () => q();
+  $('hgo').onclick = () => q();
   $('cid').onkeydown = e => { if (e.key === 'Enter') q(); };
-  $('cscan').onclick = async () => { const v = await scanOnce('查詢：掃描客戶 QR Code', '或輸入客戶ID，例如 C0001'); if (v) q(v); };
+  $('hscan').onclick = async () => { const v = await scanOnce('查詢：掃描客戶 QR Code', '或輸入客戶ID，例如 C0001'); if (v) q(v); };
+  if (prefill) q(prefill);
 }
 
 // ─────────────── 新增商品 ───────────────

@@ -46,11 +46,14 @@ const CUSTOMER_ID_RE = /^[A-Z0-9_-]{1,30}$/;       // 例：C0001
 const CUSTOMER_QR_PREFIX = 'SPA-CUS-';             // 客戶 QR 內容 = SPA-CUS- + 客戶ID
 const QR_FOLDERS = { product: '商品QRCode', customer: '客戶QRCode' };
 const QR_BATCH_LIMIT = 40;                         // 每次最多產生幾張 QR 圖（避免超過執行時間）
+const CUSTOMER_NAME_MAX = 50;
+const PHONE_RE = /^\+?\d{6,15}$/;                   // 正規化後：可有開頭 +，6～15 位數字
+const CUSTOMER_LIST_MAX = 50;                      // 客戶列表一次最多回傳筆數
 
 // 每張表程式會用到的欄位（setup() 會檢查）
 const REQUIRED_HEADERS = {
   [SH.PRODUCTS]: ['商品ID', 'QR編碼', '商品名稱', '分類', '規格/容量', '庫存單位', '期初庫存', '安全庫存', '啟用狀態', '備註', '建立人', '建立時間', 'QR圖片'],
-  [SH.CUSTOMERS]: ['客戶ID', '客戶名稱', 'QR編碼', 'QR圖片', '啟用狀態', '建立時間', '備註', '檢查結果'],
+  [SH.CUSTOMERS]: ['客戶ID', '客戶名稱', '電話', 'QR編碼', 'QR圖片', '啟用狀態', '建立時間', '備註', '檢查結果', '建立人', '修改人', '修改時間'],
   [SH.CATEGORIES]: ['分類名稱', '分類代碼', '最後流水號', '啟用狀態'],
   [SH.LEDGER]: ['異動ID', 'RequestID', '異動時間', '異動類型', '商品ID', '商品名稱', '掃描碼', '數量', '庫存變化', '操作人', '操作人UserID', '關聯ID/單號', '狀態', '原因/備註', '客戶編號'],
   [SH.BATCHES]: ['批次ID', '批次名稱', '狀態', '建立人', '建立人UserID', '開始時間', '結案時間', '結案人', '備註'],
@@ -75,6 +78,7 @@ const PERM = {
   USER_APPROVE: '審核員工',
   ROLE_ASSIGN: '指派角色',
   CUSTOMER_VIEW: '查詢客戶紀錄',
+  CUSTOMER_MANAGE: '客戶管理',
 };
 
 const TX = { PURCHASE: '進貨', SALE: '銷貨', ADJUST: '盤點調整', REVERSAL: '沖銷' };
@@ -85,8 +89,13 @@ const ACTIONS = {
   me:                { auth: 'any' },
   bootstrap:         { auth: 'any' },
   listRecentTx:      { perm: PERM.REVERSE },
-  customerHistory:   { perm: PERM.CUSTOMER_VIEW },
+  customerHistory:   { perm: null }, // 需要「查詢客戶紀錄」或「客戶管理」，在函式內檢查
   customerLookup:    { perm: null }, // 需要「銷貨」或「查詢客戶紀錄」其中之一，在函式內檢查
+  customerList:      { perm: null }, // 需要「客戶管理」或「查詢客戶紀錄」，在函式內檢查
+  customerGet:       { perm: null }, // 同上
+  customerCreate:    { perm: PERM.CUSTOMER_MANAGE, write: true },
+  customerUpdate:    { perm: PERM.CUSTOMER_MANAGE, write: true },
+  regenerateQr:      { perm: null, write: true }, // 商品需「新增商品」、客戶需「客戶管理」，在函式內檢查
   lookup:            { perm: null },
   stockQuery:        { perm: null },
   getTransactionStatus: { perm: null },
@@ -124,6 +133,7 @@ function doPost(e) {
   const started = Date.now();
   let req = {};
   let user = null;
+  AFTER_LOCK_ = [];
   try {
     const body = (e && e.postData && e.postData.contents) || '{}';
     if (body.length > MAX_BODY_CHARS) throw new AppError('BAD_REQUEST', '請求內容過大');
@@ -166,6 +176,7 @@ function doPost(e) {
         saveRequest_(requestId, action, user.userId, r);
         return r;
       });
+      runAfterLock_(result); // 例如：新增客戶後把 QR 圖存到雲端硬碟（較慢，不佔用鎖）
     } else {
       preload_(); // 唯讀：不需要鎖，一次批次讀取
       checkUser(false);
@@ -184,6 +195,17 @@ function doPost(e) {
   }
 }
 
+// 寫入完成、釋放鎖之後才執行的工作（失敗不影響已完成的交易）
+let AFTER_LOCK_ = [];
+function runAfterLock_(result) {
+  const tasks = AFTER_LOCK_; AFTER_LOCK_ = [];
+  tasks.forEach(fn => {
+    try { fn(result); } catch (err) {
+      try { log_('WARN', 'afterLock', '', '', 'AFTER_LOCK_FAILED', String(err && err.message || err), 0); } catch (e) {}
+    }
+  });
+}
+
 const HANDLERS = {
   me: (req, user) => ({
     userId: user.userId,
@@ -195,7 +217,21 @@ const HANDLERS = {
     activeBatch: activeBatch_(),
   }),
   bootstrap: (req, user) => bootstrap_(req, user),
-  customerHistory: (req) => customerHistory_(req),
+  customerHistory: (req, user) => {
+    requireAnyPerm_(user, [PERM.CUSTOMER_VIEW, PERM.CUSTOMER_MANAGE], '沒有查詢客戶紀錄的權限');
+    return customerHistory_(req);
+  },
+  customerList: (req, user) => customerList_(req, user),
+  customerGet: (req, user) => {
+    requireAnyPerm_(user, [PERM.CUSTOMER_MANAGE, PERM.CUSTOMER_VIEW], '沒有查詢客戶的權限');
+    const id = customerId_(req.customerId);
+    const r = rows_(table_(SH.CUSTOMERS)).find(c => String(c['客戶ID']).trim().toUpperCase() === id);
+    if (!r) throw new AppError('CUSTOMER_NOT_FOUND', '查無此客戶（' + id + '）');
+    return customerView_(r, user);
+  },
+  customerCreate: (req, user) => customerCreate_(req, user),
+  customerUpdate: (req, user) => customerUpdate_(req, user),
+  regenerateQr: (req, user) => regenerateQr_(req, user),
   customerLookup: (req, user) => {
     if (user.perms.indexOf(PERM.SALE) < 0 && user.perms.indexOf(PERM.CUSTOMER_VIEW) < 0) throw new AppError('PERMISSION_DENIED', '沒有查詢客戶的權限');
     const c = findCustomer_(customerId_(req.customerId));
@@ -462,6 +498,292 @@ function findCustomer_(id) {
   return { id: id, name: String(c['客戶名稱'] || '') };
 }
 
+// ───────────────────────────── 客戶管理 ─────────────────────────────
+
+function requireAnyPerm_(user, perms, message) {
+  if (!perms.some(p => user.perms.indexOf(p) >= 0)) throw new AppError('PERMISSION_DENIED', message);
+}
+
+/** 姓名：去掉控制字元與多餘空白，1～50 字 */
+function customerName_(v) {
+  const s = String(v == null ? '' : v).replace(/[\u0000-\u001f\u007f\u200b-\u200f\u2028-\u202e\u2066-\u2069]/g, '').replace(/\s+/g, ' ').trim();
+  if (!s) throw new AppError('INVALID_INPUT', '請輸入客戶姓名');
+  if (s.length > CUSTOMER_NAME_MAX) throw new AppError('INVALID_INPUT', '姓名最多 ' + CUSTOMER_NAME_MAX + ' 字');
+  return s;
+}
+
+/** 電話：去掉空白、-、( )、. 後檢查；可留空。例：0912-345-678 → 0912345678 */
+function phone_(v, required) {
+  const s = String(v == null ? '' : v).replace(/[\s\-().]/g, '');
+  if (!s) { if (required) throw new AppError('INVALID_INPUT', '請輸入電話'); return ''; }
+  if (!PHONE_RE.test(s)) throw new AppError('INVALID_INPUT', '電話格式不正確（6～15 位數字，可用 - 或空白分隔）');
+  return s;
+}
+const phoneOf_ = r => String(r['電話'] == null ? '' : r['電話']).replace(/^'/, '').replace(/[\s\-().]/g, '');
+
+/** 沒有「客戶管理」權限的人只看到遮罩後的電話（0912***678） */
+function maskPhone_(p) {
+  if (!p) return '';
+  return p.length <= 6 ? p.slice(0, 2) + '***' : p.slice(0, 4) + '***' + p.slice(-3);
+}
+
+function customerView_(r, user) {
+  const full = user.perms.indexOf(PERM.CUSTOMER_MANAGE) >= 0;
+  const phone = phoneOf_(r);
+  return {
+    customerId: String(r['客戶ID']).trim().toUpperCase(),
+    name: String(r['客戶名稱'] || ''),
+    phone: full ? phone : maskPhone_(phone),
+    phoneMasked: !full,
+    active: r['啟用狀態'] !== '否',
+    qrCode: r['QR編碼'] || CUSTOMER_QR_PREFIX + String(r['客戶ID']).trim().toUpperCase(),
+    qrSaved: !!r['QR圖片'],
+    problem: String(r['檢查結果'] || ''),
+    createdAt: fmt_(r['建立時間']),
+    updatedAt: fmt_(r['修改時間']),
+    updatedBy: String(r['修改人'] || ''),
+  };
+}
+
+/**
+ * 客戶列表／搜尋。q：
+ *   - 只有數字（可含 - 空白 +），3 碼以上 → 電話包含此數字
+ *   - 其他 → 姓名 LIKE 搜尋：預設「包含」；也可用 % 代表任意多字、_ 代表一個字（例：王%美）
+ *   - 客戶ID 完全相同也會列出；掃到客戶 QR（SPA-CUS-）視為客戶ID
+ * status：all / active / disabled；最多回傳 50 筆，新建立的在前面
+ */
+function customerList_(req, user) {
+  requireAnyPerm_(user, [PERM.CUSTOMER_MANAGE, PERM.CUSTOMER_VIEW], '沒有查詢客戶的權限');
+  let q = String(req.q == null ? '' : req.q).trim().slice(0, 50);
+  const status = ['active', 'disabled'].indexOf(req.status) >= 0 ? req.status : 'all';
+  let test = () => true;
+  let by = 'all';
+  if (q) {
+    const up = q.toUpperCase().replace(/\s+/g, '');
+    const idq = up.indexOf(CUSTOMER_QR_PREFIX) === 0 ? up.slice(CUSTOMER_QR_PREFIX.length) : up;
+    const digits = q.replace(/[\s\-().]/g, '');
+    if (/^\+?\d{3,15}$/.test(digits)) {
+      by = 'phone';
+      const d = digits.replace(/^\+/, '');
+      test = r => phoneOf_(r).indexOf(d) >= 0 || String(r['客戶ID']).trim().toUpperCase() === idq;
+    } else {
+      by = 'name';
+      const pat = q.replace(/\s+/g, ' ').toLowerCase();
+      const hasWild = /[%_]/.test(pat);
+      // 跳脫正規式特殊字元，只把 % _ 轉成萬用字元（長度已限制 50，不會有 ReDoS 問題）
+      const re = hasWild ? new RegExp('^' + pat.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*').replace(/_/g, '.') + '$') : null;
+      test = r => {
+        const n = String(r['客戶名稱'] || '').toLowerCase();
+        return (re ? re.test(n) : n.indexOf(pat) >= 0) || String(r['客戶ID']).trim().toUpperCase() === idq;
+      };
+    }
+  }
+  const all = rows_(table_(SH.CUSTOMERS)).filter(r => {
+    if (!String(r['客戶ID']).trim()) return false;
+    const active = r['啟用狀態'] !== '否';
+    if (status === 'active' && !active) return false;
+    if (status === 'disabled' && active) return false;
+    return test(r);
+  });
+  all.sort((a, b) => (b['建立時間'] instanceof Date ? b['建立時間'].getTime() : 0) - (a['建立時間'] instanceof Date ? a['建立時間'].getTime() : 0) || b._row - a._row);
+  return { by: by, total: all.length, truncated: all.length > CUSTOMER_LIST_MAX, items: all.slice(0, CUSTOMER_LIST_MAX).map(r => customerView_(r, user)) };
+}
+
+/** 同電話的其他客戶（電話可以重複，例如家人共用，但要使用者確認） */
+function samePhone_(phone, exceptId) {
+  if (!phone) return null;
+  return rows_(table_(SH.CUSTOMERS)).find(r => phoneOf_(r) === phone && String(r['客戶ID']).trim().toUpperCase() !== exceptId) || null;
+}
+function checkDupPhone_(req, phone, exceptId) {
+  const dup = samePhone_(phone, exceptId);
+  if (dup && req.allowDuplicatePhone !== true) {
+    throw new AppError('DUPLICATE_PHONE', '這支電話已經是客戶 ' + String(dup['客戶ID']).trim().toUpperCase() + ' ' + dup['客戶名稱'] + ' 的電話',
+      { customerId: String(dup['客戶ID']).trim().toUpperCase(), name: String(dup['客戶名稱'] || '') });
+  }
+}
+
+/** 寫入電話前先把該格設成純文字，避免 09 開頭的 0 被吃掉 */
+function textCell_(t, row, header) {
+  const col = t.headers.indexOf(header);
+  if (col >= 0) t.sh.getRange(row, col + 1).setNumberFormat('@');
+}
+
+function customerCreate_(req, user) {
+  const name = customerName_(req.name);
+  const phone = phone_(req.phone, true);
+  const active = req.active !== false;
+  const note = safe_(str_(req.note, 200));
+  const t = table_(SH.CUSTOMERS);
+  // 10 分鐘內同一人建立同姓名同電話：視為重複送出，直接回傳原本那筆
+  const recent = rows_(t).find(r => String(r['客戶名稱']) === name && phoneOf_(r) === phone && r['建立人'] === user.name &&
+    r['建立時間'] instanceof Date && Date.now() - r['建立時間'].getTime() < 10 * 60000);
+  if (recent) return Object.assign(customerView_(recent, user), { duplicate: true });
+  checkDupPhone_(req, phone, '');
+  let max = 0;
+  rows_(t).forEach(r => { const m = String(r['客戶ID']).trim().toUpperCase().match(/^C(\d+)$/); if (m) max = Math.max(max, Number(m[1])); });
+  const id = 'C' + String(max + 1).padStart(4, '0');
+  const now = new Date();
+  const row = lastRowOf_(t) + 1;
+  if (row > t.sh.getMaxRows()) t.sh.insertRowsAfter(t.sh.getMaxRows(), 200);
+  textCell_(t, row, '電話');
+  append_(t, onlyExisting_(t, {
+    '客戶ID': id, '客戶名稱': safe_(name), '電話': safe_(phone), 'QR編碼': CUSTOMER_QR_PREFIX + id, 'QR圖片': '',
+    '啟用狀態': active ? '是' : '否', '建立時間': now, '備註': note, '檢查結果': '', '建立人': user.name,
+  }));
+  AFTER_LOCK_.push(result => {
+    const url = saveCustomerQr_(id, name, row);
+    if (url && result) result.qrSaved = true;
+  });
+  return { customerId: id, name: name, phone: phone, phoneMasked: false, active: active, qrCode: CUSTOMER_QR_PREFIX + id, qrSaved: false, createdAt: fmt_(now) };
+}
+
+function customerUpdate_(req, user) {
+  const id = customerId_(req.customerId);
+  const t = table_(SH.CUSTOMERS);
+  const r = rows_(t).find(c => String(c['客戶ID']).trim().toUpperCase() === id);
+  if (!r) throw new AppError('CUSTOMER_NOT_FOUND', '查無此客戶（' + id + '）');
+  const patch = {};
+  const changes = [];
+  let newName = String(r['客戶名稱'] || '');
+  if (req.name !== undefined) {
+    const n = customerName_(req.name);
+    if (n !== newName) { patch['客戶名稱'] = safe_(n); changes.push('姓名'); newName = n; }
+  }
+  if (req.phone !== undefined) {
+    const p = phone_(req.phone, true);
+    if (p !== phoneOf_(r)) { checkDupPhone_(req, p, id); patch['電話'] = safe_(p); changes.push('電話'); }
+  }
+  if (req.active !== undefined) {
+    const a = req.active === true ? '是' : req.active === false ? '否' : null;
+    if (!a) throw new AppError('BAD_REQUEST', '啟用狀態格式錯誤');
+    if (a !== (r['啟用狀態'] === '否' ? '否' : '是')) { patch['啟用狀態'] = a; changes.push(a === '是' ? '啟用' : '停用'); }
+  }
+  if (!changes.length) return Object.assign(customerView_(r, user), { changed: [] });
+  patch['修改人'] = user.name;
+  patch['修改時間'] = new Date();
+  if (patch['電話'] !== undefined) textCell_(t, r._row, '電話');
+  update_(t, r._row, onlyExisting_(t, patch));
+  const url = String(r['QR圖片'] || '');
+  if (patch['客戶名稱'] && url) AFTER_LOCK_.push(() => renameQrFile_(url, id + ' ' + newName));
+  if (!url) AFTER_LOCK_.push(result => { if (saveCustomerQr_(id, newName, r._row) && result) result.qrSaved = true; });
+  const after = Object.assign({}, r, patch, { '客戶名稱': newName });
+  return Object.assign(customerView_(after, user), { changed: changes });
+}
+
+/**
+ * 把 QR 存成 PNG 到「商品QRCode」或「客戶QRCode」資料夾，並把連結寫回該列。
+ * overwrite=false：該列已有連結就不覆蓋（新增時用）；true：換成新檔，舊檔移到垃圾桶（重新產生時用）
+ * 失敗就丟出錯誤，由呼叫端記錄；排程 syncQrCodes 之後會補。
+ */
+function saveQr_(kind, id, label, row, overwrite) {
+  const folder = qrFolder_(kind);
+  const text = kind === 'product' ? 'SPA-' + id : CUSTOMER_QR_PREFIX + id;
+  const file = folder.createFile(qrPng_(text, safeFileName_(id + ' ' + (label || ''))));
+  const url = file.getUrl();
+  let old = '';
+  withLock_(() => {
+    const t = table_(kind === 'product' ? SH.PRODUCTS : SH.CUSTOMERS);
+    const iId = t.headers.indexOf(kind === 'product' ? '商品ID' : '客戶ID'), iQr = t.headers.indexOf('QR圖片');
+    // 用 ID 確認列沒有移動，才寫回
+    if (String(t.sh.getRange(row, iId + 1).getValue()).trim().toUpperCase() !== id) throw new Error('資料列已移動：' + id);
+    old = String(t.sh.getRange(row, iQr + 1).getValue() || '');
+    if (old && !overwrite) { old = ''; return; }
+    t.sh.getRange(row, iQr + 1).setValue(url);
+  });
+  if (old && old !== url) trashOldQr_(old, folder);
+  return url;
+}
+
+/** 舊的 QR 檔移到垃圾桶（只處理在 QR 資料夾裡的檔案；找不到就略過） */
+function trashOldQr_(url, folder) {
+  const m = String(url).match(/\/d\/([\w-]{10,})/);
+  if (!m) return;
+  try {
+    const f = DriveApp.getFileById(m[1]);
+    const ps = f.getParents();
+    let inFolder = false;
+    while (ps.hasNext()) if (ps.next().getId() === folder.getId()) inFolder = true;
+    if (inFolder && !f.isTrashed()) f.setTrashed(true);
+  } catch (e) { /* 檔案已不存在 */ }
+}
+
+function saveCustomerQr_(id, name, row) { return saveQr_('customer', id, name, row, false); }
+
+/**
+ * 重新產生 QR Code 圖檔（例如雲端硬碟的圖檔被刪掉、或標籤遺失要重印）。
+ * QR 內容不變（商品 SPA-商品ID、客戶 SPA-CUS-客戶ID），已經貼出去的舊標籤照樣能掃。
+ */
+function regenerateQr_(req, user) {
+  const kind = req.kind === 'product' ? 'product' : req.kind === 'customer' ? 'customer' : null;
+  if (!kind) throw new AppError('BAD_REQUEST', 'kind 必須是 product 或 customer');
+  let id, label, row, t, r;
+  if (kind === 'product') {
+    requirePerm_(user, PERM.PRODUCT_CREATE);
+    const raw = String(req.id == null ? '' : req.id).trim().toUpperCase().replace(/\s+/g, '');
+    r = productByQr_(raw.indexOf('SPA-') === 0 ? raw : 'SPA-' + raw);
+    id = String(r['商品ID']).trim().toUpperCase(); label = r['商品名稱'];
+    t = table_(SH.PRODUCTS);
+    if (r['QR編碼'] !== 'SPA-' + id) update_(t, r._row, { 'QR編碼': 'SPA-' + id });
+  } else {
+    requirePerm_(user, PERM.CUSTOMER_MANAGE);
+    id = customerId_(req.id);
+    t = table_(SH.CUSTOMERS);
+    r = rows_(t).find(c => String(c['客戶ID']).trim().toUpperCase() === id);
+    if (!r) throw new AppError('CUSTOMER_NOT_FOUND', '查無此客戶（' + id + '）');
+    if (r['檢查結果']) throw new AppError('INVALID_CUSTOMER_ID', '這位客戶的資料有問題：' + r['檢查結果'] + '，請先在「客戶資料」修正');
+    label = r['客戶名稱'];
+    if (r['QR編碼'] !== CUSTOMER_QR_PREFIX + id) update_(t, r._row, { 'QR編碼': CUSTOMER_QR_PREFIX + id });
+  }
+  // 同一個項目 30 秒內只能重新產生一次，避免連按產生一堆檔案
+  const cache = CacheService.getScriptCache();
+  const key = 'regen:' + kind + ':' + id;
+  if (cache.get(key)) throw new AppError('TOO_SOON', '剛剛已重新產生過，請稍等 30 秒再試');
+  cache.put(key, '1', 30);
+  row = r._row;
+  AFTER_LOCK_.push(result => {
+    saveQr_(kind, id, label, row, true);
+    if (result) { result.qrSaved = true; result.savedAt = fmt_(new Date()); }
+  });
+  return { kind: kind, id: id, name: String(label || ''), qrCode: kind === 'product' ? 'SPA-' + id : CUSTOMER_QR_PREFIX + id, qrSaved: false };
+}
+
+/**
+ * 試算表選單「檢查遺失的 QR 圖檔並補回」：連結指向的檔案已刪除或在垃圾桶的，清掉連結再重新產生。
+ */
+function checkQrFiles() {
+  const started = Date.now();
+  refresh_();
+  const lost = [];
+  [['product', SH.PRODUCTS, '商品ID'], ['customer', SH.CUSTOMERS, '客戶ID']].forEach(([kind, name, key]) => {
+    rows_(table_(name)).forEach(r => {
+      const url = String(r['QR圖片'] || '');
+      if (!url || Date.now() - started > 3 * 60 * 1000) return;
+      const m = url.match(/\/d\/([\w-]{10,})/);
+      let ok = false;
+      if (m) { try { ok = !DriveApp.getFileById(m[1]).isTrashed(); } catch (e) { ok = false; } }
+      if (!ok) lost.push({ kind: kind, name: name, key: key, id: String(r[key]).trim().toUpperCase(), url: url });
+    });
+  });
+  if (lost.length) {
+    withLock_(() => {
+      refresh_();
+      lost.forEach(l => {
+        const t = table_(l.name);
+        const r = rows_(t).find(x => String(x[l.key]).trim().toUpperCase() === l.id);
+        if (r && r['QR圖片'] === l.url) update_(t, r._row, { 'QR圖片': '' });
+      });
+    });
+  }
+  const res = syncQrCodes();
+  notify_('QR 圖檔檢查：遺失 ' + lost.length + ' 張，已重新產生 ' + res.created + ' 張' + (res.remaining > 0 ? '，還有 ' + res.remaining + ' 張下次產生' : ''));
+  return { lost: lost.length, created: res.created, remaining: res.remaining };
+}
+
+function renameQrFile_(url, name) {
+  const m = String(url).match(/\/d\/([\w-]{10,})/);
+  if (m) DriveApp.getFileById(m[1]).setName(safeFileName_(name) + '.png');
+}
+
 /**
  * 客戶消費紀錄：列出此客戶買過的商品（只算「有效」的銷貨，已沖銷的不算）。
  * 每項商品：累計數量、購買次數、最後購買時間；另附最近 20 筆明細。
@@ -527,7 +849,7 @@ function productById_(id) {
 function productView_(p, extra) {
   return Object.assign({
     productId: p['商品ID'], qrCode: p['QR編碼'], name: p['商品名稱'], category: p['分類'],
-    spec: p['規格/容量'], unit: p['庫存單位'], location: p['儲位'],
+    spec: p['規格/容量'], unit: p['庫存單位'], location: p['儲位'], qrSaved: !!p['QR圖片'],
   }, extra || {});
 }
 
@@ -1090,6 +1412,7 @@ function log_(level, action, requestId, userId, code, message, ms) {
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('進銷存')
     .addItem('產生缺少的 QR Code', 'syncQrCodes')
+    .addItem('檢查遺失的 QR 圖檔並補回', 'checkQrFiles')
     .addItem('安裝自動產生 QR（每 10 分鐘）', 'installQrTrigger')
     .addItem('移除自動產生 QR', 'removeQrTrigger')
     .addToUi();
@@ -1269,6 +1592,12 @@ function setup() {
     const headers = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(h => String(h).trim());
     REQUIRED_HEADERS[name].forEach(h => { if (headers.indexOf(h) < 0) problems.push(name + ' 缺少欄位：' + h); });
   });
+  const cs = ss.getSheetByName(SH.CUSTOMERS);
+  if (cs) {
+    const ch = cs.getRange(1, 1, 1, cs.getLastColumn()).getValues()[0].map(h => String(h).trim());
+    const pc = ch.indexOf('電話');
+    if (pc >= 0) cs.getRange(2, pc + 1, cs.getMaxRows() - 1, 1).setNumberFormat('@');
+  }
   const roleHeaders = table_(SH.ROLES).headers;
   Object.keys(PERM).forEach(k => { if (roleHeaders.indexOf(PERM[k]) < 0) problems.push('角色權限 缺少權限欄：' + PERM[k]); });
   if (problems.length) throw new Error('設定檢查未通過：\n' + problems.join('\n'));
