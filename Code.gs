@@ -38,11 +38,19 @@ const SH = {
   ROLES: '角色權限',
   LOGS: '系統日誌',
   REQUESTS: '請求紀錄',
+  CUSTOMERS: '客戶資料',
 };
+
+const PRODUCT_ID_RE = /^[A-Z]{1,4}-\d{2,}$/;      // 例：AE-01、AC-001、A-12
+const CUSTOMER_ID_RE = /^[A-Z0-9_-]{1,30}$/;       // 例：C0001
+const CUSTOMER_QR_PREFIX = 'SPA-CUS-';             // 客戶 QR 內容 = SPA-CUS- + 客戶ID
+const QR_FOLDERS = { product: '商品QRCode', customer: '客戶QRCode' };
+const QR_BATCH_LIMIT = 40;                         // 每次最多產生幾張 QR 圖（避免超過執行時間）
 
 // 每張表程式會用到的欄位（setup() 會檢查）
 const REQUIRED_HEADERS = {
-  [SH.PRODUCTS]: ['商品ID', 'QR編碼', '商品名稱', '分類', '規格/容量', '庫存單位', '期初庫存', '安全庫存', '供應商', '儲位', '啟用狀態', '備註', '建立人', '建立時間'],
+  [SH.PRODUCTS]: ['商品ID', 'QR編碼', '商品名稱', '分類', '規格/容量', '庫存單位', '期初庫存', '安全庫存', '啟用狀態', '備註', '建立人', '建立時間', 'QR圖片'],
+  [SH.CUSTOMERS]: ['客戶ID', '客戶名稱', 'QR編碼', 'QR圖片', '啟用狀態', '建立時間', '備註', '檢查結果'],
   [SH.CATEGORIES]: ['分類名稱', '分類代碼', '最後流水號', '啟用狀態'],
   [SH.LEDGER]: ['異動ID', 'RequestID', '異動時間', '異動類型', '商品ID', '商品名稱', '掃描碼', '數量', '庫存變化', '操作人', '操作人UserID', '關聯ID/單號', '狀態', '原因/備註', '客戶編號'],
   [SH.BATCHES]: ['批次ID', '批次名稱', '狀態', '建立人', '建立人UserID', '開始時間', '結案時間', '結案人', '備註'],
@@ -78,6 +86,7 @@ const ACTIONS = {
   bootstrap:         { auth: 'any' },
   listRecentTx:      { perm: PERM.REVERSE },
   customerHistory:   { perm: PERM.CUSTOMER_VIEW },
+  customerLookup:    { perm: null }, // 需要「銷貨」或「查詢客戶紀錄」其中之一，在函式內檢查
   lookup:            { perm: null },
   stockQuery:        { perm: null },
   getTransactionStatus: { perm: null },
@@ -187,6 +196,11 @@ const HANDLERS = {
   }),
   bootstrap: (req, user) => bootstrap_(req, user),
   customerHistory: (req) => customerHistory_(req),
+  customerLookup: (req, user) => {
+    if (user.perms.indexOf(PERM.SALE) < 0 && user.perms.indexOf(PERM.CUSTOMER_VIEW) < 0) throw new AppError('PERMISSION_DENIED', '沒有查詢客戶的權限');
+    const c = findCustomer_(customerId_(req.customerId));
+    return { customerId: c.id, name: c.name };
+  },
   listRecentTx: (req) => {
     const n = Math.min(100, Math.max(1, Number(req.limit) || 30));
     return rows_(table_(SH.LEDGER)).slice(-n).reverse().map(r => ({
@@ -388,7 +402,8 @@ function bootstrap_(req, user) {
     });
   });
   const categories = user.perms.indexOf(PERM.PRODUCT_CREATE) >= 0
-    ? rows_(table_(SH.CATEGORIES)).filter(c => c['啟用狀態'] === '是').map(c => ({ name: c['分類名稱'], code: c['分類代碼'] }))
+    ? rows_(table_(SH.CATEGORIES)).filter(c => c['啟用狀態'] === '是' && /^[A-Z]{1,4}$/i.test(String(c['分類代碼']).trim()))
+      .map(c => ({ name: c['分類名稱'], code: String(c['分類代碼']).trim().toUpperCase() }))
     : [];
   return { me: me, products: products, categories: categories, serverTime: fmt_(now) };
 }
@@ -431,10 +446,20 @@ function stockQuery_(req) {
 
 /** 客戶編號：必填，英數字與 - _，最多 30 字，統一轉大寫 */
 function customerId_(v) {
-  const id = String(v == null ? '' : v).trim().toUpperCase().replace(/\s+/g, '');
+  let id = String(v == null ? '' : v).trim().toUpperCase().replace(/\s+/g, '');
   if (!id) throw new AppError('CUSTOMER_REQUIRED', '請先輸入客戶編號');
-  if (!/^[A-Z0-9_-]{1,30}$/.test(id)) throw new AppError('INVALID_CUSTOMER_ID', '客戶編號只能包含英文、數字、- 或 _，最多 30 字');
+  if (id.indexOf(CUSTOMER_QR_PREFIX) === 0) id = id.slice(CUSTOMER_QR_PREFIX.length); // 掃描客戶 QR
+  else if (id.indexOf('SPA-') === 0) throw new AppError('WRONG_QR_TYPE', '這是商品的 QR Code，請掃描客戶的 QR Code');
+  if (!CUSTOMER_ID_RE.test(id)) throw new AppError('INVALID_CUSTOMER_ID', '客戶編號只能包含英文、數字、- 或 _，最多 30 字');
   return id;
+}
+
+/** 在「客戶資料」找客戶；銷貨時必須是已建立且未停用的客戶 */
+function findCustomer_(id) {
+  const c = rows_(table_(SH.CUSTOMERS)).find(r => String(r['客戶ID']).trim().toUpperCase() === id);
+  if (!c) throw new AppError('CUSTOMER_NOT_FOUND', '查無此客戶（' + id + '），請先在「客戶資料」建立');
+  if (c['啟用狀態'] === '否') throw new AppError('CUSTOMER_DISABLED', '此客戶已停用（' + id + '）');
+  return { id: id, name: String(c['客戶名稱'] || '') };
 }
 
 /**
@@ -459,8 +484,10 @@ function customerHistory_(req) {
     .sort((a, b) => (b.last ? b.last.getTime() : 0) - (a.last ? a.last.getTime() : 0))
     .map(it => ({ productId: it.productId, name: it.name, quantity: it.quantity, times: it.times, lastPurchased: fmt_(it.last) }));
   lines.sort((a, b) => (b.time instanceof Date ? b.time.getTime() : 0) - (a.time instanceof Date ? a.time.getTime() : 0));
+  const reg = rows_(table_(SH.CUSTOMERS)).find(r => String(r['客戶ID']).trim().toUpperCase() === cid);
   return {
     customerId: cid,
+    name: reg ? String(reg['客戶名稱'] || '') : null,
     products: products,
     totalQuantity: products.reduce((s, p) => s + p.quantity, 0),
     visits: lines.length,
@@ -473,7 +500,8 @@ function findProduct_(req) {
   let raw = String(req.qrCode || req.productId || '').trim().toUpperCase().replace(/\s+/g, '');
   if (!raw) throw new AppError('BAD_REQUEST', '請掃描 QR Code 或輸入商品ID');
   if (raw.indexOf('SPA-') === 0) raw = raw.slice(4);
-  if (!/^[A-Z]{2,4}-\d{3,}$/.test(raw)) throw new AppError('INVALID_PRODUCT_ID', '商品ID格式不正確，例如 AE-001');
+  if (raw.indexOf('CUS-') === 0) throw new AppError('WRONG_QR_TYPE', '這是客戶的 QR Code，不是商品');
+  if (!PRODUCT_ID_RE.test(raw)) throw new AppError('INVALID_PRODUCT_ID', '商品ID格式不正確，例如 AE-01');
   const p = rows_(table_(SH.PRODUCTS)).find(r => String(r['商品ID']).toUpperCase() === raw);
   if (!p) throw new AppError('PRODUCT_NOT_FOUND', '找不到商品：' + raw);
   return p;
@@ -481,8 +509,10 @@ function findProduct_(req) {
 
 function productByQr_(qr) {
   const code = String(qr || '').trim().toUpperCase();
-  if (!/^SPA-[A-Z]{2,4}-\d{3,}$/.test(code)) throw new AppError('INVALID_QR', '不是本系統的商品 QR Code');
-  const p = rows_(table_(SH.PRODUCTS)).find(r => String(r['QR編碼']).toUpperCase() === code);
+  if (code.indexOf(CUSTOMER_QR_PREFIX) === 0) throw new AppError('WRONG_QR_TYPE', '這是客戶的 QR Code，不是商品');
+  if (code.indexOf('SPA-') !== 0 || !PRODUCT_ID_RE.test(code.slice(4))) throw new AppError('INVALID_QR', '不是本系統的商品 QR Code');
+  // QR編碼欄可能還沒補（人工新增的商品），所以也用「SPA-商品ID」比對
+  const p = rows_(table_(SH.PRODUCTS)).find(r => String(r['QR編碼']).toUpperCase() === code || 'SPA-' + String(r['商品ID']).trim().toUpperCase() === code);
   if (!p) throw new AppError('PRODUCT_NOT_FOUND', '找不到商品：' + code);
   if (p['啟用狀態'] !== '是') throw new AppError('PRODUCT_DISABLED', '商品已停用：' + p['商品名稱']);
   return p;
@@ -511,7 +541,7 @@ function stockOf_(p) {
 
 function moveStock_(req, user, type) {
   const qty = intIn_(req.quantity, 1, QTY_MAX, '數量');
-  const customerId = type === TX.SALE ? customerId_(req.customerId) : '';
+  const customerId = type === TX.SALE ? findCustomer_(customerId_(req.customerId)).id : '';
   const p = productByQr_(req.qrCode);
   assertNotLocked_(p);
   const before = stockOf_(p);
@@ -578,21 +608,24 @@ function createProduct_(req, user) {
   const recent = products.find(p => p['商品名稱'] === safe_(name) && p['分類'] === cat['分類名稱'] && p['建立人'] === safe_(user.name)
     && p['建立時間'] instanceof Date && Date.now() - p['建立時間'].getTime() < 600000);
   if (recent) return { productId: recent['商品ID'], qrCode: recent['QR編碼'], name: recent['商品名稱'], recovered: true, note: '這個商品剛剛已建立過' };
-  let seq = Number(cat['最後流水號']) || 0;
-  let id;
-  do { // 流水號只增不減；保險起見跳過已存在的 ID
-    seq += 1;
-    id = code + '-' + String(seq).padStart(3, '0');
-  } while (products.some(p => p['商品ID'] === id));
+  if (!code || !/^[A-Z]{1,4}$/.test(code)) throw new AppError('BAD_REQUEST', '「' + cat['分類名稱'] + '」沒有設定分類代碼，請先在「分類」頁籤填寫');
+  // 依現有商品決定下一號：沿用該代碼目前最大的流水號與位數（至少 2 位），只增不減
+  let max = Number(cat['最後流水號']) || 0, width = 2;
+  products.forEach(p => {
+    const m = String(p['商品ID']).toUpperCase().match(/^([A-Z]{1,4})-(\d+)$/);
+    if (m && m[1] === code) { max = Math.max(max, Number(m[2])); width = Math.max(width, m[2].length); }
+  });
+  let seq = max, id;
+  do { seq += 1; id = code + '-' + String(seq).padStart(width, '0'); } while (products.some(p => p['商品ID'] === id));
   const qr = 'SPA-' + id;
 
-  append_(pt, {
+  append_(pt, onlyExisting_(pt, {
     '商品ID': id, 'QR編碼': qr, '商品名稱': safe_(name), '分類': cat['分類名稱'],
     '規格/容量': safe_(str_(req.spec, 30)), '庫存單位': safe_(unit),
     '期初庫存': 0, '安全庫存': safety, '供應商': safe_(str_(req.supplier, 40)),
     '儲位': safe_(str_(req.location, 30)), '啟用狀態': '是', '備註': safe_(str_(req.note, 200)),
     '建立人': safe_(user.name), '建立時間': new Date(),
-  });
+  })); // QR 圖片由背景排程產生並存到雲端硬碟
   update_(ct, cat._row, { '最後流水號': seq }); // 商品寫入成功後才推進流水號
   return { productId: id, qrCode: qr, name: name, note: '新商品期初庫存為 0，請用「進貨」登記數量' };
 }
@@ -856,7 +889,7 @@ function saveRequest_(requestId, action, userId, result) {
 const tableCache_ = {};
 
 // 每次請求一開始批次讀取的工作表（請求紀錄、系統日誌不在內）
-const PRELOAD = [SH.PRODUCTS, SH.CATEGORIES, SH.LEDGER, SH.BATCHES, SH.SESSIONS, SH.COUNTS, SH.USERS, SH.ROLES];
+const PRELOAD = [SH.PRODUCTS, SH.CATEGORIES, SH.LEDGER, SH.BATCHES, SH.SESSIONS, SH.COUNTS, SH.USERS, SH.ROLES, SH.CUSTOMERS];
 
 /**
  * 用 Sheets 進階服務一次讀取多張表（一個 API 呼叫），比逐張讀快很多。
@@ -980,6 +1013,13 @@ function writeCells_(t, row, obj) {
   flush();
 }
 
+/** 只保留工作表實際存在的欄位（例如已刪除的「供應商」「儲位」就略過） */
+function onlyExisting_(t, obj) {
+  const out = {};
+  Object.keys(obj).forEach(k => { if (t.headers.indexOf(k) >= 0) out[k] = obj[k]; });
+  return out;
+}
+
 function withLock_(fn) {
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(LOCK_WAIT_MS)) throw new AppError('SYSTEM_BUSY', '系統忙碌中，請稍後再試');
@@ -1039,6 +1079,174 @@ function log_(level, action, requestId, userId, code, message, ms) {
     '操作人UserID': userId || '', '錯誤代碼': code || '', '訊息': safe_(String(message || '').slice(0, 500)), '執行毫秒': ms,
   };
   t.sh.appendRow(t.headers.map(h => (h in rec ? rec[h] : ''))); // appendRow 本身是原子操作，不需要鎖
+}
+
+// ───────────────────────────── QR Code 圖檔（存到雲端硬碟） ─────────────────────────────
+//
+// 圖檔用專案內的 qrcode.gs（qrcode-generator，MIT 授權）在伺服器端產生，不送到任何外部 QR 服務。
+// 存放位置：試算表所在的資料夾底下「商品QRCode」「客戶QRCode」兩個資料夾。
+// 執行方式：試算表選單「進銷存 → 產生缺少的 QR Code」，或安裝每 10 分鐘自動執行的排程。
+
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('進銷存')
+    .addItem('產生缺少的 QR Code', 'syncQrCodes')
+    .addItem('安裝自動產生 QR（每 10 分鐘）', 'installQrTrigger')
+    .addItem('移除自動產生 QR', 'removeQrTrigger')
+    .addToUi();
+}
+
+function installQrTrigger() {
+  removeQrTrigger();
+  ScriptApp.newTrigger('syncQrCodes').timeBased().everyMinutes(10).create();
+  notify_('已安裝：每 10 分鐘自動檢查並產生缺少的 QR Code');
+}
+
+function removeQrTrigger() {
+  ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'syncQrCodes').forEach(t => ScriptApp.deleteTrigger(t));
+}
+
+function notify_(msg) {
+  try { SpreadsheetApp.getActive().toast(msg, '進銷存', 8); } catch (e) {}
+  Logger.log(msg);
+}
+
+/**
+ * 1) 補齊資料：商品沒有 QR編碼的補上 SPA-商品ID；客戶沒有客戶ID的自動編號（C0001…）、補上 QR編碼並檢查重複
+ * 2) 為「QR圖片」還是空白的商品與客戶產生 PNG，存到雲端硬碟，並把檔案連結寫回試算表
+ */
+function syncQrCodes() {
+  const started = Date.now();
+  // 第 1 步：在鎖內補齊編號（很快）
+  withLock_(() => { refresh_(); fillProductCodes_(); fillCustomerCodes_(); });
+
+  // 第 2 步：產生圖檔（較慢，不佔用鎖，避免卡住 LINE 上的操作）
+  refresh_();
+  const jobs = [];
+  rows_(table_(SH.PRODUCTS)).forEach(p => {
+    const id = String(p['商品ID']).trim().toUpperCase();
+    if (!p['QR圖片'] && PRODUCT_ID_RE.test(id) && p['QR編碼'] === 'SPA-' + id) {
+      jobs.push({ kind: 'product', id: id, text: p['QR編碼'], label: p['商品名稱'] });
+    }
+  });
+  rows_(table_(SH.CUSTOMERS)).forEach(c => {
+    const id = String(c['客戶ID']).trim().toUpperCase();
+    if (!c['QR圖片'] && CUSTOMER_ID_RE.test(id) && c['QR編碼'] === CUSTOMER_QR_PREFIX + id && !c['檢查結果']) {
+      jobs.push({ kind: 'customer', id: id, text: c['QR編碼'], label: c['客戶名稱'] });
+    }
+  });
+  const done = [];
+  const folders = {};
+  for (const j of jobs.slice(0, QR_BATCH_LIMIT)) {
+    if (Date.now() - started > 4 * 60 * 1000) break; // 預留時間，避免超過 6 分鐘上限
+    try {
+      const folder = folders[j.kind] || (folders[j.kind] = qrFolder_(j.kind));
+      const file = folder.createFile(qrPng_(j.text, safeFileName_(j.id + ' ' + (j.label || ''))));
+      done.push({ kind: j.kind, id: j.id, url: file.getUrl() });
+    } catch (err) {
+      log_('ERROR', 'syncQrCodes', '', '', 'QR_FILE_FAILED', j.kind + ' ' + j.id + '：' + (err && err.message), 0);
+    }
+  }
+
+  // 第 3 步：在鎖內把連結寫回（用 ID 重新找列，避免期間有人新增資料造成錯位）
+  if (done.length) {
+    withLock_(() => {
+      refresh_();
+      const pt = table_(SH.PRODUCTS), ct = table_(SH.CUSTOMERS);
+      const pRows = rows_(pt), cRows = rows_(ct);
+      done.forEach(d => {
+        const list = d.kind === 'product' ? pRows : cRows;
+        const key = d.kind === 'product' ? '商品ID' : '客戶ID';
+        const r = list.find(x => String(x[key]).trim().toUpperCase() === d.id);
+        if (r && !r['QR圖片']) update_(d.kind === 'product' ? pt : ct, r._row, { 'QR圖片': d.url });
+      });
+    });
+  }
+  const left = jobs.length - done.length;
+  notify_('QR Code：本次產生 ' + done.length + ' 張' + (left > 0 ? '，還有 ' + left + ' 張會在下次產生' : '，全部完成'));
+  return { created: done.length, remaining: left };
+}
+
+/** 商品：有商品ID但 QR編碼空白或不一致時，補成 SPA-商品ID */
+function fillProductCodes_() {
+  const t = table_(SH.PRODUCTS);
+  rows_(t).forEach(p => {
+    const id = String(p['商品ID']).trim().toUpperCase();
+    if (PRODUCT_ID_RE.test(id) && !p['QR編碼']) update_(t, p._row, { 'QR編碼': 'SPA-' + id });
+  });
+}
+
+/** 客戶：自動編號、補 QR編碼、檢查格式與重複（問題寫在「檢查結果」，有問題的不產生 QR） */
+function fillCustomerCodes_() {
+  const t = table_(SH.CUSTOMERS);
+  const rows = rows_t_(t);
+  let max = 0;
+  rows.forEach(r => { const m = String(r['客戶ID']).trim().toUpperCase().match(/^C(\d+)$/); if (m) max = Math.max(max, Number(m[1])); });
+  const seen = {};
+  rows.forEach(r => { const id = String(r['客戶ID']).trim().toUpperCase(); if (id) seen[id] = (seen[id] || 0) + 1; });
+  rows.forEach(r => {
+    let id = String(r['客戶ID']).trim().toUpperCase();
+    const patch = {};
+    if (!id) {
+      if (!String(r['客戶名稱']).trim()) return;            // 空白列
+      max += 1; id = 'C' + String(max).padStart(4, '0');
+      patch['客戶ID'] = id; seen[id] = 1;
+    } else if (id !== r['客戶ID']) {
+      patch['客戶ID'] = id;                                   // 統一大寫、去空白
+    }
+    let problem = '';
+    if (!CUSTOMER_ID_RE.test(id)) problem = '客戶ID格式錯誤（只能英數字、- 或 _）';
+    else if (seen[id] > 1) problem = '客戶ID重複';
+    if (problem !== String(r['檢查結果'] || '')) patch['檢查結果'] = problem;
+    if (!problem && r['QR編碼'] !== CUSTOMER_QR_PREFIX + id) { patch['QR編碼'] = CUSTOMER_QR_PREFIX + id; patch['QR圖片'] = ''; }
+    if (!r['建立時間']) patch['建立時間'] = new Date();
+    if (Object.keys(patch).length) update_(t, r._row, patch);
+  });
+}
+
+/** 客戶資料是人工輸入的，客戶ID可能空白：以「客戶ID 或 客戶名稱」任一有值判斷資料列 */
+function rows_t_(t) {
+  const n = t.sh.getLastRow();
+  if (n < 2) return [];
+  const vals = t.sh.getRange(2, 1, n - 1, t.headers.length).getValues();
+  const iId = t.headers.indexOf('客戶ID'), iName = t.headers.indexOf('客戶名稱');
+  const out = [];
+  vals.forEach((v, i) => {
+    if (String(v[iId]).trim() === '' && String(v[iName]).trim() === '') return;
+    const o = { _row: i + 2 };
+    t.headers.forEach((h, j) => { if (h) o[h] = v[j]; });
+    out.push(o);
+  });
+  return out;
+}
+
+/** 取得（或建立）QR 資料夾：試算表所在資料夾底下的「商品QRCode」「客戶QRCode」 */
+function qrFolder_(kind) {
+  const props = PropertiesService.getScriptProperties();
+  const key = 'QR_FOLDER_' + kind.toUpperCase();
+  const saved = props.getProperty(key);
+  if (saved) { try { const f = DriveApp.getFolderById(saved); if (!f.isTrashed()) return f; } catch (e) {} }
+  const parents = DriveApp.getFileById(SpreadsheetApp.getActive().getId()).getParents();
+  const parent = parents.hasNext() ? parents.next() : DriveApp.getRootFolder();
+  const name = QR_FOLDERS[kind];
+  const found = parent.getFoldersByName(name);
+  const folder = found.hasNext() ? found.next() : parent.createFolder(name);
+  props.setProperty(key, folder.getId());
+  return folder;
+}
+
+/** 用專案內的 qrcode-generator 產生 QR，輸出 PNG（失敗時退回 GIF） */
+function qrPng_(text, fileName) {
+  const q = qrcode(0, 'M');
+  q.addData(text);
+  q.make();
+  const dataUrl = q.createDataURL(12, 4); // 每格 12px、留白 4 格，列印也清楚
+  const gif = Utilities.newBlob(Utilities.base64Decode(dataUrl.split(',')[1]), 'image/gif', fileName + '.gif');
+  try { return gif.getAs('image/png').setName(fileName + '.png'); } catch (e) { return gif; }
+}
+
+/** 檔名只留安全字元（中英文、數字、空白、- _ .） */
+function safeFileName_(s) {
+  return String(s).replace(/[\\/:*?"<>|#%&{}$!'@+`=\r\n\t]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || 'qrcode';
 }
 
 // ───────────────────────────── 安裝與檢查 ─────────────────────────────
