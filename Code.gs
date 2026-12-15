@@ -1,0 +1,1075 @@
+/**
+ * 芙洛雅 進銷存系統｜Google Apps Script 後端（交易核心）
+ *
+ * 部署：網頁應用程式，執行身分「我」，存取權「任何人」。
+ * 指令碼屬性（專案設定 → 指令碼屬性）：
+ *   AUTH_MODE              LINE 或 DEV。DEV 只用於還沒有 LINE 的開發測試，正式環境一定要 LINE。
+ *   LINE_LOGIN_CHANNEL_ID  LINE Login channel 的 Channel ID（AUTH_MODE=LINE 時必填）
+ *   DEV_ALLOWED_USERS      DEV 模式可用的測試帳號，逗號分隔，例如 dev-owner,dev-staff
+ *
+ * 所有請求都是 POST，body 為 JSON 字串（Content-Type: text/plain），格式：
+ *   { action, requestId?, idToken? | devUserId?/devUserName?, ...參數 }
+ * 回應：{ ok: true, data } 或 { ok: false, code, message, data? }
+ */
+
+// ───────────────────────────── 設定 ─────────────────────────────
+
+const TZ = 'Asia/Taipei';
+const LOCK_WAIT_MS = 10000;
+const STOCKTAKE_SESSION_MINUTES = 10;
+const QTY_MAX = 9999;
+const COUNT_MAX = 99999;
+const TOKEN_VERIFY_URL = 'https://api.line.me/oauth2/v2.1/verify';
+const MAX_BODY_CHARS = 20000;        // 請求內容上限
+const AUTH_FAIL_PER_MIN = 60;        // 全系統每分鐘驗證失敗上限，超過就暫停呼叫 LINE（保護 UrlFetch 配額）
+const USER_REQ_PER_MIN = 120;        // 每位使用者每分鐘請求上限
+const MAX_PENDING_USERS = 20;        // 待審核人數上限，避免被大量註冊灌爆
+// 這些錯誤不寫進系統日誌（避免被惡意請求灌爆），改用計數
+const NO_LOG_CODES = ['AUTH_REQUIRED', 'AUTH_EXPIRED', 'RATE_LIMITED', 'REGISTRATION_CLOSED'];
+
+const SH = {
+  PRODUCTS: '商品資料',
+  CATEGORIES: '分類',
+  LEDGER: '庫存異動',
+  BATCHES: '盤點批次',
+  SESSIONS: '盤點作業',
+  COUNTS: '盤點紀錄',
+  USERS: '人員權限',
+  ROLES: '角色權限',
+  LOGS: '系統日誌',
+  REQUESTS: '請求紀錄',
+};
+
+// 每張表程式會用到的欄位（setup() 會檢查）
+const REQUIRED_HEADERS = {
+  [SH.PRODUCTS]: ['商品ID', 'QR編碼', '商品名稱', '分類', '規格/容量', '庫存單位', '期初庫存', '安全庫存', '供應商', '儲位', '啟用狀態', '備註', '建立人', '建立時間'],
+  [SH.CATEGORIES]: ['分類名稱', '分類代碼', '最後流水號', '啟用狀態'],
+  [SH.LEDGER]: ['異動ID', 'RequestID', '異動時間', '異動類型', '商品ID', '商品名稱', '掃描碼', '數量', '庫存變化', '操作人', '操作人UserID', '關聯ID/單號', '狀態', '原因/備註', '客戶編號'],
+  [SH.BATCHES]: ['批次ID', '批次名稱', '狀態', '建立人', '建立人UserID', '開始時間', '結案時間', '結案人', '備註'],
+  [SH.SESSIONS]: ['SessionID', '批次ID', '商品ID', '商品名稱', '盤點人', '盤點人UserID', '開始時間', '到期時間', '開始時系統庫存', '狀態', '結束時間', '解除人', '解除原因'],
+  [SH.COUNTS]: ['盤點紀錄ID', 'RequestID', '批次ID', 'SessionID', '商品ID', '商品名稱', '盤點次數', '系統庫存(提交時)', '實際數量', '差異(實際-系統)', '盤點人', '盤點人UserID', '提交時間', '狀態', '審核人', '審核時間', '調整異動ID', '備註'],
+  [SH.USERS]: ['LINE userId', 'LINE名稱', '員工姓名', '角色', '啟用狀態', '審核狀態', '建立時間', '最後使用時間', '審核人', '備註'],
+  [SH.ROLES]: ['角色名稱'],
+  [SH.LOGS]: ['時間', '等級', '動作', 'RequestID', '操作人UserID', '錯誤代碼', '訊息', '執行毫秒'],
+  [SH.REQUESTS]: ['RequestID', '動作', '操作人UserID', '結果', '建立時間'],
+};
+
+// 角色權限表的欄名 → 程式內的權限代碼
+const PERM = {
+  SALE: '銷貨',
+  PURCHASE: '進貨',
+  STOCKTAKE: '盤點',
+  PRODUCT_CREATE: '新增商品',
+  BATCH_MANAGE: '開盤點批次',
+  COUNT_APPROVE: '核准盤點差異',
+  STOCKTAKE_UNLOCK: '解除盤點鎖',
+  REVERSE: '沖銷交易',
+  USER_APPROVE: '審核員工',
+  ROLE_ASSIGN: '指派角色',
+  CUSTOMER_VIEW: '查詢客戶紀錄',
+};
+
+const TX = { PURCHASE: '進貨', SALE: '銷貨', ADJUST: '盤點調整', REVERSAL: '沖銷' };
+
+// 動作設定：perm = 需要的權限；write = 會寫入資料（需要 RequestID 與鎖）
+const ACTIONS = {
+  ping:              { auth: false },
+  me:                { auth: 'any' },
+  bootstrap:         { auth: 'any' },
+  listRecentTx:      { perm: PERM.REVERSE },
+  customerHistory:   { perm: PERM.CUSTOMER_VIEW },
+  lookup:            { perm: null },
+  stockQuery:        { perm: null },
+  getTransactionStatus: { perm: null },
+  sale:              { perm: PERM.SALE, write: true },
+  purchase:          { perm: PERM.PURCHASE, write: true },
+  reverse:           { perm: PERM.REVERSE, write: true },
+  createProduct:     { perm: PERM.PRODUCT_CREATE, write: true },
+  listCategories:    { perm: PERM.PRODUCT_CREATE },
+  openBatch:         { perm: PERM.BATCH_MANAGE, write: true },
+  closeBatch:        { perm: PERM.BATCH_MANAGE, write: true },
+  stocktakeStart:    { perm: PERM.STOCKTAKE, write: true },
+  stocktakeSubmit:   { perm: PERM.STOCKTAKE, write: true },
+  stocktakeCancel:   { perm: PERM.STOCKTAKE, write: true },
+  stocktakeUnlock:   { perm: PERM.STOCKTAKE_UNLOCK, write: true },
+  approveCount:      { perm: PERM.COUNT_APPROVE, write: true },
+  rejectCount:       { perm: PERM.COUNT_APPROVE, write: true },
+  listPendingCounts: { perm: PERM.COUNT_APPROVE },
+  approveUser:       { perm: PERM.USER_APPROVE, write: true },
+  setUserRoles:      { perm: PERM.ROLE_ASSIGN, write: true },
+  listPendingUsers:  { perm: PERM.USER_APPROVE },
+};
+
+// ───────────────────────────── 進入點 ─────────────────────────────
+
+function doGet() {
+  return json_({ ok: true, data: { pong: true, time: fmt_(new Date()), readMode: readMode_() } });
+}
+
+/** batch = 已啟用 Sheets 進階服務；single = 逐張讀取（較慢） */
+function readMode_() {
+  return typeof Sheets === 'undefined' ? 'single' : 'batch';
+}
+
+function doPost(e) {
+  const started = Date.now();
+  let req = {};
+  let user = null;
+  try {
+    const body = (e && e.postData && e.postData.contents) || '{}';
+    if (body.length > MAX_BODY_CHARS) throw new AppError('BAD_REQUEST', '請求內容過大');
+    try {
+      req = JSON.parse(body);
+      if (!req || typeof req !== 'object' || Array.isArray(req)) throw new Error('not object');
+    } catch (err) {
+      throw new AppError('BAD_REQUEST', '請求格式錯誤');
+    }
+    const action = String(req.action || '');
+    const def = ACTIONS[action];
+    if (!def) throw new AppError('BAD_REQUEST', '不支援的動作：' + action);
+    if (action === 'ping') return json_({ ok: true, data: { pong: true, time: fmt_(new Date()) } });
+
+    // 身分驗證在鎖外面做（可能呼叫 LINE API）
+    const identity = authenticate_(req);
+    rateLimit_('u:' + identity.userId, USER_REQ_PER_MIN, '操作太頻繁，請稍後再試');
+    const checkUser = (inLock) => {
+      user = loadUser_(identity, inLock); // 未登記的人會被自動登記為待審核
+      if (def.auth !== 'any') requireActive_(user);
+      if (def.perm) requirePerm_(user, def.perm);
+    };
+
+    let result;
+    if (def.write) {
+      const requestId = String(req.requestId || '');
+      if (!/^[A-Za-z0-9_-]{8,64}$/.test(requestId)) throw new AppError('BAD_REQUEST', '缺少或無效的 requestId');
+      // 寫入：先取得鎖，再一次批次讀取，權限檢查與交易都用這份最新資料（只讀一次）
+      result = withLock_(() => {
+        preload_();
+        checkUser(true);
+        const prev = findRequest_(requestId);
+        if (prev) {
+          if (prev.userId !== user.userId || prev.action !== action) {
+            throw new AppError('REQUEST_ID_CONFLICT', '此 requestId 已用於其他請求');
+          }
+          return Object.assign({}, prev.result, { replayed: true });
+        }
+        const r = HANDLERS[action](req, user);
+        saveRequest_(requestId, action, user.userId, r);
+        return r;
+      });
+    } else {
+      preload_(); // 唯讀：不需要鎖，一次批次讀取
+      checkUser(false);
+      result = HANDLERS[action](req, user);
+    }
+    return json_({ ok: true, data: result });
+  } catch (err) {
+    const code = err instanceof AppError ? err.code : 'INTERNAL_ERROR';
+    const message = err instanceof AppError ? err.message : '系統錯誤';
+    const level = err instanceof AppError ? 'WARN' : 'ERROR';
+    try {
+      if (NO_LOG_CODES.indexOf(code) < 0) log_(level, String(req.action || ''), req.requestId, user && user.userId, code,
+        err instanceof AppError ? err.message : String(err && err.stack || err), Date.now() - started);
+    } catch (ignore) {}
+    return json_({ ok: false, code: code, message: message, data: err.data || null });
+  }
+}
+
+const HANDLERS = {
+  me: (req, user) => ({
+    userId: user.userId,
+    name: user.name,
+    status: user.status,
+    active: user.active,
+    roles: user.roles,
+    permissions: user.perms,
+    activeBatch: activeBatch_(),
+  }),
+  bootstrap: (req, user) => bootstrap_(req, user),
+  customerHistory: (req) => customerHistory_(req),
+  listRecentTx: (req) => {
+    const n = Math.min(100, Math.max(1, Number(req.limit) || 30));
+    return rows_(table_(SH.LEDGER)).slice(-n).reverse().map(r => ({
+      txId: r['異動ID'], time: fmt_(r['異動時間']), type: r['異動類型'], productId: r['商品ID'],
+      name: r['商品名稱'], quantity: r['數量'], change: r['庫存變化'], by: r['操作人'],
+      status: r['狀態'], note: r['原因/備註'], ref: r['關聯ID/單號'],
+    }));
+  },
+  lookup: (req) => lookup_(req),
+  stockQuery: (req) => stockQuery_(req),
+  getTransactionStatus: (req, user) => {
+    const r = findRequest_(String(req.targetRequestId || ''));
+    if (!r) return { found: false };
+    if (r.userId !== user.userId) throw new AppError('PERMISSION_DENIED', '無法查詢他人的請求');
+    return { found: true, action: r.action, result: r.result };
+  },
+  sale: (req, user) => moveStock_(req, user, TX.SALE),
+  purchase: (req, user) => moveStock_(req, user, TX.PURCHASE),
+  reverse: (req, user) => reverse_(req, user),
+  createProduct: (req, user) => createProduct_(req, user),
+  listCategories: () => rows_(table_(SH.CATEGORIES)).filter(c => c['啟用狀態'] === '是')
+    .map(c => ({ name: c['分類名稱'], code: c['分類代碼'] })),
+  openBatch: (req, user) => openBatch_(req, user),
+  closeBatch: (req, user) => closeBatch_(req, user),
+  stocktakeStart: (req, user) => stocktakeStart_(req, user),
+  stocktakeSubmit: (req, user) => stocktakeSubmit_(req, user),
+  stocktakeCancel: (req, user) => stocktakeCancel_(req, user),
+  stocktakeUnlock: (req, user) => stocktakeUnlock_(req, user),
+  approveCount: (req, user) => approveCount_(req, user),
+  rejectCount: (req, user) => rejectCount_(req, user),
+  listPendingCounts: () => rows_(table_(SH.COUNTS)).filter(r => r['狀態'] === '待核准').map(countView_),
+  approveUser: (req, user) => approveUser_(req, user),
+  setUserRoles: (req, user) => setUserRoles_(req, user),
+  listPendingUsers: () => rows_(table_(SH.USERS)).filter(u => u['審核狀態'] === '待審核')
+    .map(u => ({ userId: u['LINE userId'], name: u['LINE名稱'], createdAt: fmt_(u['建立時間']) })),
+};
+
+// ───────────────────────────── 身分與權限 ─────────────────────────────
+
+function authenticate_(req) {
+  const props = PropertiesService.getScriptProperties();
+  const mode = (props.getProperty('AUTH_MODE') || 'LINE').toUpperCase();
+
+  // MIXED：開發期間同時接受 LINE 與 DEV（有 idToken 走 LINE，否則走 DEV）。正式環境請用 LINE。
+  if (mode === 'DEV' || (mode === 'MIXED' && !req.idToken)) {
+    const allowed = (props.getProperty('DEV_ALLOWED_USERS') || '').split(',').map(s => s.trim()).filter(String);
+    const id = String(req.devUserId || '');
+    if (!id || allowed.indexOf(id) < 0) throw new AppError('AUTH_REQUIRED', '請重新從 LINE 開啟');
+    return { userId: id, name: String(req.devUserName || id).slice(0, 50) };
+  }
+
+  const token = String(req.idToken || '');
+  // 格式不像 JWT 的直接拒絕，不浪費 LINE 驗證呼叫
+  if (!token || token.length > 4096 || !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(token)) throw new AppError('AUTH_REQUIRED', '請重新從 LINE 開啟');
+  const channelId = props.getProperty('LINE_LOGIN_CHANNEL_ID');
+  if (!channelId) throw new AppError('INTERNAL_ERROR', '尚未設定 LINE_LOGIN_CHANNEL_ID');
+
+  const cache = CacheService.getScriptCache();
+  const key = 'tok:' + Utilities.base64EncodeWebSafe(
+    Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, token));
+  const hit = cache.get(key);
+  if (hit) return JSON.parse(hit);
+  if (cache.get('bad:' + key)) throw new AppError('AUTH_EXPIRED', '登入已過期，請重新從 LINE 開啟');
+  // 驗證失敗太多次（可能是攻擊）：暫停呼叫 LINE，保護配額
+  const failKey = 'af:' + Math.floor(Date.now() / 60000);
+  if (Number(cache.get(failKey) || 0) >= AUTH_FAIL_PER_MIN) throw new AppError('RATE_LIMITED', '系統忙碌中，請稍後再試');
+
+  let res;
+  try {
+    res = UrlFetchApp.fetch(TOKEN_VERIFY_URL, {
+      method: 'post',
+      payload: { id_token: token, client_id: channelId },
+      muteHttpExceptions: true,
+    });
+  } catch (err) {
+    throw new AppError('AUTH_SERVICE_UNAVAILABLE', 'LINE 驗證服務暫時無法連線，請稍後再試');
+  }
+  const status = res.getResponseCode();
+  if (status >= 500) throw new AppError('AUTH_SERVICE_UNAVAILABLE', 'LINE 驗證服務暫時異常，請稍後再試');
+  if (status !== 200) {
+    cache.put('bad:' + key, '1', 600);
+    const n = Number(cache.get(failKey) || 0) + 1;
+    cache.put(failKey, String(n), 120);
+    if (n === AUTH_FAIL_PER_MIN) log_('WARN', 'auth', '', '', 'AUTH_FAIL_BURST', '一分鐘內驗證失敗達 ' + n + ' 次，已暫停呼叫 LINE 驗證', 0);
+    throw new AppError('AUTH_EXPIRED', '登入已過期，請重新從 LINE 開啟');
+  }
+  const p = JSON.parse(res.getContentText());
+  const identity = { userId: p.sub, name: String(p.name || '').slice(0, 50) };
+  const ttl = Math.min(3600, Math.max(0, Math.floor(p.exp - Date.now() / 1000) - 30));
+  if (ttl > 60) cache.put(key, JSON.stringify(identity), ttl);
+  return identity;
+}
+
+/** 簡單的每分鐘計數限制（CacheService，近似值即可） */
+function rateLimit_(name, limit, message) {
+  const cache = CacheService.getScriptCache();
+  const key = 'rl:' + name + ':' + Math.floor(Date.now() / 60000);
+  const n = Number(cache.get(key) || 0) + 1;
+  cache.put(key, String(n), 120);
+  if (n > limit) throw new AppError('RATE_LIMITED', message);
+}
+
+function loadUser_(identity, inLock) {
+  const t = table_(SH.USERS);
+  let row = rows_(t).find(u => u['LINE userId'] === identity.userId);
+  const now = new Date();
+  if (!row) {
+    const register = () => {
+      const tu = table_(SH.USERS);
+      const all = rows_(tu);
+      if (all.some(u => u['LINE userId'] === identity.userId)) return;
+      if (all.filter(u => u['審核狀態'] === '待審核').length >= MAX_PENDING_USERS) {
+        throw new AppError('REGISTRATION_CLOSED', '目前待審核的申請太多，請直接聯絡店長');
+      }
+      append_(tu, {
+        'LINE userId': identity.userId, 'LINE名稱': safe_(identity.name), '員工姓名': '',
+        '角色': '', '啟用狀態': '否', '審核狀態': '待審核', '建立時間': now, '最後使用時間': now,
+      });
+    };
+    if (inLock) register();
+    else withLock_(() => { refresh_(); register(); });
+    row = rows_(table_(SH.USERS)).find(u => u['LINE userId'] === identity.userId);
+  } else {
+    // 減少寫入：名稱變了或超過 1 小時才更新最後使用時間
+    const last = row['最後使用時間'];
+    const stale = !(last instanceof Date) || now - last > 3600000;
+    const nameChanged = safe_(identity.name) !== row['LINE名稱'];
+    if (stale || nameChanged) update_(t, row._row, { '最後使用時間': now, 'LINE名稱': safe_(identity.name) });
+  }
+  const roles = splitRoles_(row['角色']);
+  return {
+    userId: identity.userId,
+    name: row['員工姓名'] || identity.name,
+    roles: roles,
+    perms: permsFor_(roles),
+    status: row['審核狀態'],
+    active: row['啟用狀態'] === '是' && row['審核狀態'] === '已核准',
+  };
+}
+
+function splitRoles_(v) {
+  return String(v || '').split(/[,，、]/).map(s => s.trim()).filter(String);
+}
+
+function permsFor_(roles) {
+  const t = table_(SH.ROLES);
+  const out = {};
+  rows_(t).forEach(r => {
+    if (roles.indexOf(String(r['角色名稱']).trim()) < 0) return;
+    Object.keys(PERM).forEach(k => { if (r[PERM[k]] === true) out[PERM[k]] = true; });
+  });
+  return Object.keys(out);
+}
+
+function requireActive_(user) {
+  if (user.status === '待審核') throw new AppError('EMPLOYEE_PENDING', '帳號待審核，請聯絡店長或管理者');
+  if (!user.active) throw new AppError('PERMISSION_DENIED', '帳號未啟用');
+}
+
+function requirePerm_(user, perm) {
+  if (user.perms.indexOf(perm) < 0) throw new AppError('PERMISSION_DENIED', '沒有「' + perm + '」權限');
+}
+
+// ───────────────────────────── 商品與庫存 ─────────────────────────────
+
+function lookup_(req) {
+  const p = productByQr_(req.qrCode);
+  const lock = activeSessionFor_(p['商品ID']);
+  return productView_(p, {
+    stock: stockOf_(p),
+    stocktakeLock: lock ? { by: lock['盤點人'], until: fmt_(lock['到期時間']) } : null,
+  });
+}
+
+/**
+ * LIFF 開啟時呼叫一次：身分、權限、盤點批次、所有啟用商品與目前庫存（一次算完）。
+ * 待審核或未啟用的人只拿到身分資訊。
+ */
+function bootstrap_(req, user) {
+  const me = HANDLERS.me(req, user);
+  if (!user.active) return { me: me, products: [], categories: [] };
+  const sums = {};
+  rows_(table_(SH.LEDGER)).forEach(r => {
+    const id = r['商品ID'];
+    sums[id] = (sums[id] || 0) + (Number(r['庫存變化']) || 0);
+  });
+  const now = new Date();
+  const locked = {};
+  rows_(table_(SH.SESSIONS)).forEach(s => {
+    if (s['狀態'] === '盤點中' && s['到期時間'] instanceof Date && s['到期時間'] >= now) locked[s['商品ID']] = s['盤點人'];
+  });
+  const products = rows_(table_(SH.PRODUCTS)).filter(p => p['啟用狀態'] === '是').map(p => {
+    const stock = (Number(p['期初庫存']) || 0) + (sums[p['商品ID']] || 0);
+    const safety = Number(p['安全庫存']) || 0;
+    return productView_(p, {
+      stock: stock, safetyStock: safety,
+      level: stock <= 0 ? '缺貨' : stock <= safety ? '需補貨' : '正常',
+      lockedBy: locked[p['商品ID']] || null,
+    });
+  });
+  const categories = user.perms.indexOf(PERM.PRODUCT_CREATE) >= 0
+    ? rows_(table_(SH.CATEGORIES)).filter(c => c['啟用狀態'] === '是').map(c => ({ name: c['分類名稱'], code: c['分類代碼'] }))
+    : [];
+  return { me: me, products: products, categories: categories, serverTime: fmt_(now) };
+}
+
+/**
+ * 即時查庫存：用 qrCode（掃描）或 productId（手動輸入）查詢，停用商品也查得到。
+ * 回傳目前庫存、安全庫存、補貨狀態、盤點鎖定、待核准盤點，以及最近 5 筆異動。
+ */
+function stockQuery_(req) {
+  const p = findProduct_(req);
+  const id = p['商品ID'];
+  const initial = Number(p['期初庫存']) || 0;
+  let sum = 0;
+  const mine = [];
+  rows_(table_(SH.LEDGER)).forEach(r => {
+    if (r['商品ID'] !== id) return;
+    sum += Number(r['庫存變化']) || 0;
+    mine.push(r);
+  });
+  const stock = initial + sum;
+  const safety = Number(p['安全庫存']) || 0;
+  const lock = activeSessionFor_(id);
+  const pending = rows_(table_(SH.COUNTS)).find(c => c['商品ID'] === id && c['狀態'] === '待核准');
+  const recent = mine.slice(-5).reverse().map(r => ({
+    time: fmt_(r['異動時間']), type: r['異動類型'], quantity: r['數量'], change: r['庫存變化'],
+    by: r['操作人'], status: r['狀態'], txId: r['異動ID'],
+  }));
+  return productView_(p, {
+    active: p['啟用狀態'] === '是',
+    stock: stock,
+    safetyStock: safety,
+    level: stock <= 0 ? '缺貨' : stock <= safety ? '需補貨' : '正常',
+    suggestedReorder: Math.max(0, safety - stock),
+    stocktakeLock: lock ? { by: lock['盤點人'], until: fmt_(lock['到期時間']) } : null,
+    pendingCount: pending ? countView_(pending) : null,
+    recent: recent,
+    queriedAt: fmt_(new Date()),
+  });
+}
+
+/** 客戶編號：必填，英數字與 - _，最多 30 字，統一轉大寫 */
+function customerId_(v) {
+  const id = String(v == null ? '' : v).trim().toUpperCase().replace(/\s+/g, '');
+  if (!id) throw new AppError('CUSTOMER_REQUIRED', '請先輸入客戶編號');
+  if (!/^[A-Z0-9_-]{1,30}$/.test(id)) throw new AppError('INVALID_CUSTOMER_ID', '客戶編號只能包含英文、數字、- 或 _，最多 30 字');
+  return id;
+}
+
+/**
+ * 客戶消費紀錄：列出此客戶買過的商品（只算「有效」的銷貨，已沖銷的不算）。
+ * 每項商品：累計數量、購買次數、最後購買時間；另附最近 20 筆明細。
+ */
+function customerHistory_(req) {
+  const cid = customerId_(req.customerId);
+  const items = {};
+  const lines = [];
+  rows_(table_(SH.LEDGER)).forEach(r => {
+    if (String(r['客戶編號']).toUpperCase() !== cid || r['異動類型'] !== TX.SALE || r['狀態'] !== '有效') return;
+    const id = r['商品ID'];
+    const t = r['異動時間'];
+    const it = items[id] || (items[id] = { productId: id, name: r['商品名稱'], quantity: 0, times: 0, last: null });
+    it.quantity += Number(r['數量']) || 0;
+    it.times += 1;
+    if (t instanceof Date && (!it.last || t > it.last)) it.last = t;
+    lines.push({ time: t, productId: id, name: r['商品名稱'], quantity: r['數量'], by: r['操作人'] });
+  });
+  const products = Object.keys(items).map(k => items[k])
+    .sort((a, b) => (b.last ? b.last.getTime() : 0) - (a.last ? a.last.getTime() : 0))
+    .map(it => ({ productId: it.productId, name: it.name, quantity: it.quantity, times: it.times, lastPurchased: fmt_(it.last) }));
+  lines.sort((a, b) => (b.time instanceof Date ? b.time.getTime() : 0) - (a.time instanceof Date ? a.time.getTime() : 0));
+  return {
+    customerId: cid,
+    products: products,
+    totalQuantity: products.reduce((s, p) => s + p.quantity, 0),
+    visits: lines.length,
+    recent: lines.slice(0, 20).map(l => Object.assign({}, l, { time: fmt_(l.time) })),
+  };
+}
+
+/** 依 qrCode 或 productId 找商品；接受「SPA-AE-001」「AE-001」「ae-001」等寫法 */
+function findProduct_(req) {
+  let raw = String(req.qrCode || req.productId || '').trim().toUpperCase().replace(/\s+/g, '');
+  if (!raw) throw new AppError('BAD_REQUEST', '請掃描 QR Code 或輸入商品ID');
+  if (raw.indexOf('SPA-') === 0) raw = raw.slice(4);
+  if (!/^[A-Z]{2,4}-\d{3,}$/.test(raw)) throw new AppError('INVALID_PRODUCT_ID', '商品ID格式不正確，例如 AE-001');
+  const p = rows_(table_(SH.PRODUCTS)).find(r => String(r['商品ID']).toUpperCase() === raw);
+  if (!p) throw new AppError('PRODUCT_NOT_FOUND', '找不到商品：' + raw);
+  return p;
+}
+
+function productByQr_(qr) {
+  const code = String(qr || '').trim().toUpperCase();
+  if (!/^SPA-[A-Z]{2,4}-\d{3,}$/.test(code)) throw new AppError('INVALID_QR', '不是本系統的商品 QR Code');
+  const p = rows_(table_(SH.PRODUCTS)).find(r => String(r['QR編碼']).toUpperCase() === code);
+  if (!p) throw new AppError('PRODUCT_NOT_FOUND', '找不到商品：' + code);
+  if (p['啟用狀態'] !== '是') throw new AppError('PRODUCT_DISABLED', '商品已停用：' + p['商品名稱']);
+  return p;
+}
+
+function productById_(id) {
+  const p = rows_(table_(SH.PRODUCTS)).find(r => r['商品ID'] === id);
+  if (!p) throw new AppError('PRODUCT_NOT_FOUND', '找不到商品：' + id);
+  return p;
+}
+
+function productView_(p, extra) {
+  return Object.assign({
+    productId: p['商品ID'], qrCode: p['QR編碼'], name: p['商品名稱'], category: p['分類'],
+    spec: p['規格/容量'], unit: p['庫存單位'], location: p['儲位'],
+  }, extra || {});
+}
+
+/** 目前庫存 = 期初庫存 + 帳本中該商品所有庫存變化（含已沖銷與沖銷列，兩者相抵） */
+function stockOf_(p) {
+  const t = table_(SH.LEDGER);
+  const id = p['商品ID'];
+  const sum = rows_(t).reduce((s, r) => s + (r['商品ID'] === id ? Number(r['庫存變化']) || 0 : 0), 0);
+  return (Number(p['期初庫存']) || 0) + sum;
+}
+
+function moveStock_(req, user, type) {
+  const qty = intIn_(req.quantity, 1, QTY_MAX, '數量');
+  const customerId = type === TX.SALE ? customerId_(req.customerId) : '';
+  const p = productByQr_(req.qrCode);
+  assertNotLocked_(p);
+  const before = stockOf_(p);
+  const change = type === TX.SALE ? -qty : qty;
+  if (before + change < 0) {
+    throw new AppError('INSUFFICIENT_STOCK', '庫存不足：目前 ' + before + ' ' + p['庫存單位'], { stock: before });
+  }
+  const txId = newId_('TX');
+  append_(table_(SH.LEDGER), {
+    '異動ID': txId, 'RequestID': req.requestId, '異動時間': new Date(), '異動類型': type,
+    '商品ID': p['商品ID'], '商品名稱': p['商品名稱'], '掃描碼': p['QR編碼'], '數量': qty,
+    '庫存變化': change, '操作人': safe_(user.name), '操作人UserID': user.userId,
+    '關聯ID/單號': '', '狀態': '有效', '原因/備註': safe_(str_(req.note, 200)), '客戶編號': customerId,
+  });
+  return productView_(p, { txId: txId, type: type, quantity: qty, customerId: customerId, stockBefore: before, stockAfter: before + change });
+}
+
+function reverse_(req, user) {
+  const t = table_(SH.LEDGER);
+  const txId = String(req.txId || '');
+  const orig = rows_(t).find(r => r['異動ID'] === txId);
+  if (!orig) throw new AppError('TX_NOT_FOUND', '找不到交易：' + txId);
+  if (orig['異動類型'] === TX.REVERSAL) throw new AppError('INVALID_STATE', '沖銷紀錄不能再沖銷');
+  if (orig['狀態'] !== '有效') throw new AppError('ALREADY_REVERSED', '此交易已沖銷');
+  const reason = str_(req.reason, 200);
+  if (!reason) throw new AppError('BAD_REQUEST', '請填寫沖銷原因');
+  // 防重複：上次已寫入沖銷列、但還沒標記原交易就中斷時，只補標記，不再寫一次
+  const done = rows_(t).find(r => r['異動類型'] === TX.REVERSAL && r['關聯ID/單號'] === txId);
+  if (done) {
+    update_(t, orig._row, { '狀態': '已沖銷' });
+    return { txId: done['異動ID'], reversedTxId: txId, recovered: true };
+  }
+  const p = productById_(orig['商品ID']);
+  assertNotLocked_(p);
+  const before = stockOf_(p);
+  const change = -Number(orig['庫存變化']);
+  if (before + change < 0) throw new AppError('INSUFFICIENT_STOCK', '沖銷後庫存會變成負數', { stock: before });
+  const newTx = newId_('TX');
+  append_(t, {
+    '異動ID': newTx, 'RequestID': req.requestId, '異動時間': new Date(), '異動類型': TX.REVERSAL,
+    '商品ID': orig['商品ID'], '商品名稱': orig['商品名稱'], '掃描碼': orig['掃描碼'],
+    '數量': orig['數量'], '庫存變化': change, '操作人': safe_(user.name), '操作人UserID': user.userId,
+    '關聯ID/單號': txId, '狀態': '有效', '原因/備註': safe_(reason), '客戶編號': orig['客戶編號'] || '',
+  });
+  update_(t, orig._row, { '狀態': '已沖銷' });
+  return { txId: newTx, reversedTxId: txId, stockBefore: before, stockAfter: before + change };
+}
+
+function createProduct_(req, user) {
+  const name = str_(req.name, 60);
+  if (!name) throw new AppError('BAD_REQUEST', '請填寫商品名稱');
+  const unit = str_(req.unit, 10);
+  if (!unit) throw new AppError('BAD_REQUEST', '請填寫庫存單位');
+  const safety = intIn_(req.safetyStock == null ? 0 : req.safetyStock, 0, COUNT_MAX, '安全庫存');
+
+  const ct = table_(SH.CATEGORIES);
+  const cat = rows_(ct).find(c => c['分類名稱'] === req.category && c['啟用狀態'] === '是');
+  if (!cat) throw new AppError('BAD_REQUEST', '分類不存在或已停用');
+  const code = String(cat['分類代碼']).trim().toUpperCase();
+
+  const pt = table_(SH.PRODUCTS);
+  const products = rows_(pt);
+  // 防重複：同一人 10 分鐘內建立過同分類、同名稱的商品（上次中斷或重複按），直接回傳那一筆
+  const recent = products.find(p => p['商品名稱'] === safe_(name) && p['分類'] === cat['分類名稱'] && p['建立人'] === safe_(user.name)
+    && p['建立時間'] instanceof Date && Date.now() - p['建立時間'].getTime() < 600000);
+  if (recent) return { productId: recent['商品ID'], qrCode: recent['QR編碼'], name: recent['商品名稱'], recovered: true, note: '這個商品剛剛已建立過' };
+  let seq = Number(cat['最後流水號']) || 0;
+  let id;
+  do { // 流水號只增不減；保險起見跳過已存在的 ID
+    seq += 1;
+    id = code + '-' + String(seq).padStart(3, '0');
+  } while (products.some(p => p['商品ID'] === id));
+  const qr = 'SPA-' + id;
+
+  append_(pt, {
+    '商品ID': id, 'QR編碼': qr, '商品名稱': safe_(name), '分類': cat['分類名稱'],
+    '規格/容量': safe_(str_(req.spec, 30)), '庫存單位': safe_(unit),
+    '期初庫存': 0, '安全庫存': safety, '供應商': safe_(str_(req.supplier, 40)),
+    '儲位': safe_(str_(req.location, 30)), '啟用狀態': '是', '備註': safe_(str_(req.note, 200)),
+    '建立人': safe_(user.name), '建立時間': new Date(),
+  });
+  update_(ct, cat._row, { '最後流水號': seq }); // 商品寫入成功後才推進流水號
+  return { productId: id, qrCode: qr, name: name, note: '新商品期初庫存為 0，請用「進貨」登記數量' };
+}
+
+// ───────────────────────────── 盤點 ─────────────────────────────
+
+function activeBatch_() {
+  const b = rows_(table_(SH.BATCHES)).find(r => r['狀態'] === '進行中');
+  return b ? { batchId: b['批次ID'], name: b['批次名稱'], startedAt: fmt_(b['開始時間']) } : null;
+}
+
+function openBatch_(req, user) {
+  if (activeBatch_()) throw new AppError('BATCH_ALREADY_OPEN', '已有進行中的盤點批次');
+  const t = table_(SH.BATCHES);
+  const day = Utilities.formatDate(new Date(), TZ, 'yyyyMMdd');
+  const n = rows_(t).filter(r => String(r['批次ID']).indexOf('ST-' + day) === 0).length + 1;
+  const id = 'ST-' + day + '-' + String(n).padStart(2, '0');
+  append_(t, {
+    '批次ID': id, '批次名稱': safe_(str_(req.name, 40) || ('盤點 ' + day)), '狀態': '進行中',
+    '建立人': safe_(user.name), '建立人UserID': user.userId, '開始時間': new Date(),
+  });
+  return { batchId: id };
+}
+
+function closeBatch_(req, user) {
+  const t = table_(SH.BATCHES);
+  const b = rows_(t).find(r => r['批次ID'] === req.batchId && r['狀態'] === '進行中');
+  if (!b) throw new AppError('BATCH_NOT_FOUND', '找不到進行中的批次');
+  expireSessions_();
+  if (rows_(table_(SH.SESSIONS)).some(s => s['批次ID'] === b['批次ID'] && s['狀態'] === '盤點中')) {
+    throw new AppError('INVALID_STATE', '還有商品盤點中，無法結案');
+  }
+  if (rows_(table_(SH.COUNTS)).some(c => c['批次ID'] === b['批次ID'] && c['狀態'] === '待核准')) {
+    throw new AppError('INVALID_STATE', '還有待核准的盤點差異，無法結案');
+  }
+  update_(t, b._row, { '狀態': '已結案', '結案時間': new Date(), '結案人': safe_(user.name) });
+  return { batchId: b['批次ID'] };
+}
+
+/** 把逾時的盤點中 Session 標成已逾時（會改資料，只在鎖內呼叫） */
+function expireSessions_() {
+  const t = table_(SH.SESSIONS);
+  const now = new Date();
+  rows_(t).forEach(s => {
+    if (s['狀態'] === '盤點中' && s['到期時間'] instanceof Date && s['到期時間'] < now) {
+      update_(t, s._row, { '狀態': '已逾時', '結束時間': now });
+    }
+  });
+}
+
+/** 唯讀判斷：未逾時的盤點中 Session */
+function activeSessionFor_(productId) {
+  const now = new Date();
+  return rows_(table_(SH.SESSIONS)).find(s => s['商品ID'] === productId && s['狀態'] === '盤點中'
+    && s['到期時間'] instanceof Date && s['到期時間'] >= now) || null;
+}
+
+function assertNotLocked_(p) {
+  const s = activeSessionFor_(p['商品ID']);
+  if (s) {
+    throw new AppError('STOCKTAKE_LOCKED', p['商品名稱'] + ' 正在由 ' + s['盤點人'] + ' 盤點中',
+      { by: s['盤點人'], until: fmt_(s['到期時間']) });
+  }
+}
+
+function stocktakeStart_(req, user) {
+  const batch = activeBatch_();
+  if (!batch) throw new AppError('NO_ACTIVE_BATCH', '目前沒有進行中的盤點批次');
+  const p = productByQr_(req.qrCode);
+  expireSessions_();
+
+  const s = activeSessionFor_(p['商品ID']);
+  if (s) {
+    if (s['盤點人UserID'] === user.userId) return sessionView_(s, p); // 同一人重開畫面，沿用原 Session
+    throw new AppError('STOCKTAKE_LOCKED', '此商品正在由 ' + s['盤點人'] + ' 盤點中',
+      { by: s['盤點人'], startedAt: fmt_(s['開始時間']), until: fmt_(s['到期時間']) });
+  }
+  const counts = rows_(table_(SH.COUNTS)).filter(c => c['商品ID'] === p['商品ID']);
+  const pending = counts.find(c => c['狀態'] === '待核准');
+  if (pending) {
+    throw new AppError('STOCKTAKE_PENDING', '此商品有待核准的盤點結果（' + pending['盤點人'] + '），核准或退回後才能再盤點',
+      countView_(pending));
+  }
+  const done = counts.find(c => c['批次ID'] === batch.batchId && c['狀態'] === '已核准');
+  if (done) {
+    throw new AppError('STOCKTAKE_COMPLETED', '此商品在本批次已盤點完成（' + done['盤點人'] + '）', countView_(done));
+  }
+
+  const now = new Date();
+  const row = {
+    'SessionID': newId_('SS'), '批次ID': batch.batchId, '商品ID': p['商品ID'], '商品名稱': p['商品名稱'],
+    '盤點人': safe_(user.name), '盤點人UserID': user.userId, '開始時間': now,
+    '到期時間': new Date(now.getTime() + STOCKTAKE_SESSION_MINUTES * 60000),
+    '開始時系統庫存': stockOf_(p), '狀態': '盤點中',
+  };
+  append_(table_(SH.SESSIONS), row);
+  return sessionView_(row, p);
+}
+
+function sessionView_(s, p) {
+  return productView_(p, {
+    sessionId: s['SessionID'], batchId: s['批次ID'], expiresAt: fmt_(s['到期時間']),
+  });
+}
+
+function stocktakeSubmit_(req, user) {
+  const actual = intIn_(req.actualQuantity, 0, COUNT_MAX, '實際數量');
+  const st = table_(SH.SESSIONS);
+  const s = rows_(st).find(r => r['SessionID'] === req.sessionId);
+  if (!s) throw new AppError('SESSION_NOT_FOUND', '找不到盤點作業');
+  if (s['盤點人UserID'] !== user.userId) throw new AppError('PERMISSION_DENIED', '這不是你的盤點作業');
+  // 防重複：這個 Session 已經有盤點紀錄（上次中斷或重送），補上解鎖並回傳原結果
+  const existing = rows_(table_(SH.COUNTS)).find(c => c['SessionID'] === s['SessionID']);
+  if (existing) {
+    if (s['狀態'] === '盤點中') update_(st, s._row, { '狀態': '已提交', '結束時間': new Date() });
+    return productView_(productById_(s['商品ID']), {
+      countId: existing['盤點紀錄ID'], systemStock: existing['系統庫存(提交時)'], actualQuantity: existing['實際數量'],
+      difference: existing['差異(實際-系統)'], attempt: existing['盤點次數'], recovered: true,
+    });
+  }
+  if (s['狀態'] !== '盤點中') {
+    throw new AppError('SESSION_INVALID', '盤點作業已' + String(s['狀態']).replace('已', '') + '，請重新掃描', { status: s['狀態'] });
+  }
+  if (!(s['到期時間'] instanceof Date) || s['到期時間'] < new Date()) {
+    update_(st, s._row, { '狀態': '已逾時', '結束時間': new Date() });
+    throw new AppError('SESSION_INVALID', '盤點作業已逾時，請重新掃描', { status: '已逾時' });
+  }
+  const p = productById_(s['商品ID']);
+  const system = stockOf_(p);
+  const ct = table_(SH.COUNTS);
+  const attempt = rows_(ct).filter(c => c['批次ID'] === s['批次ID'] && c['商品ID'] === s['商品ID']).length + 1;
+  const id = newId_('SC');
+  const now = new Date();
+  append_(ct, {
+    '盤點紀錄ID': id, 'RequestID': req.requestId, '批次ID': s['批次ID'], 'SessionID': s['SessionID'],
+    '商品ID': p['商品ID'], '商品名稱': p['商品名稱'], '盤點次數': attempt,
+    '系統庫存(提交時)': system, '實際數量': actual, '差異(實際-系統)': actual - system,
+    '盤點人': safe_(user.name), '盤點人UserID': user.userId, '提交時間': now, '狀態': '待核准',
+    '備註': safe_(str_(req.note, 200)),
+  });
+  update_(st, s._row, { '狀態': '已提交', '結束時間': now }); // 提交後立即解鎖
+  return productView_(p, { countId: id, systemStock: system, actualQuantity: actual, difference: actual - system, attempt: attempt });
+}
+
+function stocktakeCancel_(req, user) {
+  const st = table_(SH.SESSIONS);
+  const s = rows_(st).find(r => r['SessionID'] === req.sessionId);
+  if (!s || s['盤點人UserID'] !== user.userId) throw new AppError('SESSION_NOT_FOUND', '找不到你的盤點作業');
+  if (s['狀態'] !== '盤點中') return { sessionId: s['SessionID'], status: s['狀態'] };
+  update_(st, s._row, { '狀態': '已取消', '結束時間': new Date(), '解除人': safe_(user.name), '解除原因': '盤點人自行取消' });
+  return { sessionId: s['SessionID'], status: '已取消' };
+}
+
+function stocktakeUnlock_(req, user) {
+  const reason = str_(req.reason, 200);
+  if (!reason) throw new AppError('BAD_REQUEST', '請填寫解除原因');
+  const st = table_(SH.SESSIONS);
+  const s = rows_(st).find(r => r['狀態'] === '盤點中' &&
+    (r['SessionID'] === req.sessionId || (req.productId && r['商品ID'] === req.productId)));
+  if (!s) throw new AppError('SESSION_NOT_FOUND', '沒有盤點中的作業');
+  update_(st, s._row, { '狀態': '已取消', '結束時間': new Date(), '解除人': safe_(user.name), '解除原因': safe_(reason) });
+  return { sessionId: s['SessionID'], productId: s['商品ID'], status: '已取消' };
+}
+
+function approveCount_(req, user) {
+  const ct = table_(SH.COUNTS);
+  const c = rows_(ct).find(r => r['盤點紀錄ID'] === req.countId);
+  if (!c) throw new AppError('COUNT_NOT_FOUND', '找不到盤點紀錄');
+  if (c['狀態'] !== '待核准') throw new AppError('INVALID_STATE', '此盤點紀錄狀態為「' + c['狀態'] + '」');
+  if (c['盤點人UserID'] === user.userId) throw new AppError('SELF_APPROVAL', '不能核准自己的盤點結果');
+
+  const diff = Number(c['差異(實際-系統)']) || 0;
+  let txId = '';
+  // 防重複：已有這筆盤點的調整異動（上次中斷），直接沿用
+  const prevAdj = rows_(table_(SH.LEDGER)).find(r => r['異動類型'] === TX.ADJUST && r['關聯ID/單號'] === c['盤點紀錄ID']);
+  if (prevAdj) txId = prevAdj['異動ID'];
+  else if (diff !== 0) {
+    const p = productById_(c['商品ID']);
+    const before = stockOf_(p);
+    if (before + diff < 0) {
+      throw new AppError('INSUFFICIENT_STOCK', '依差異調整後庫存會變成負數，請退回重盤', { stock: before, difference: diff });
+    }
+    txId = newId_('TX');
+    append_(table_(SH.LEDGER), {
+      '異動ID': txId, 'RequestID': req.requestId, '異動時間': new Date(), '異動類型': TX.ADJUST,
+      '商品ID': p['商品ID'], '商品名稱': p['商品名稱'], '掃描碼': p['QR編碼'], '數量': Math.abs(diff),
+      '庫存變化': diff, '操作人': safe_(user.name), '操作人UserID': user.userId,
+      '關聯ID/單號': c['盤點紀錄ID'], '狀態': '有效', '原因/備註': '盤點差異核准（盤點人：' + c['盤點人'] + '）',
+    });
+  }
+  update_(ct, c._row, { '狀態': '已核准', '審核人': safe_(user.name), '審核時間': new Date(), '調整異動ID': txId });
+  return { countId: c['盤點紀錄ID'], difference: diff, adjustTxId: txId || null };
+}
+
+function rejectCount_(req, user) {
+  const ct = table_(SH.COUNTS);
+  const c = rows_(ct).find(r => r['盤點紀錄ID'] === req.countId);
+  if (!c) throw new AppError('COUNT_NOT_FOUND', '找不到盤點紀錄');
+  if (c['狀態'] !== '待核准') throw new AppError('INVALID_STATE', '此盤點紀錄狀態為「' + c['狀態'] + '」');
+  const reason = str_(req.reason, 200);
+  if (!reason) throw new AppError('BAD_REQUEST', '請填寫退回原因');
+  update_(ct, c._row, { '狀態': '已退回', '審核人': safe_(user.name), '審核時間': new Date(), '備註': safe_(reason) });
+  return { countId: c['盤點紀錄ID'], status: '已退回' };
+}
+
+function countView_(c) {
+  return {
+    countId: c['盤點紀錄ID'], batchId: c['批次ID'], productId: c['商品ID'], name: c['商品名稱'],
+    attempt: c['盤點次數'], systemStock: c['系統庫存(提交時)'], actualQuantity: c['實際數量'],
+    difference: c['差異(實際-系統)'], countedBy: c['盤點人'], submittedAt: fmt_(c['提交時間']), status: c['狀態'],
+  };
+}
+
+// ───────────────────────────── 人員 ─────────────────────────────
+
+function approveUser_(req, user) {
+  const t = table_(SH.USERS);
+  const u = rows_(t).find(r => r['LINE userId'] === req.targetUserId);
+  if (!u) throw new AppError('USER_NOT_FOUND', '找不到員工');
+  if (u['LINE userId'] === user.userId) throw new AppError('SELF_APPROVAL', '不能審核自己');
+  const approve = req.approve !== false;
+  const patch = { '審核狀態': approve ? '已核准' : '已拒絕', '啟用狀態': approve ? '是' : '否', '審核人': safe_(user.name) };
+  if (req.employeeName) patch['員工姓名'] = safe_(str_(req.employeeName, 30));
+  if (approve && !splitRoles_(u['角色']).length) patch['角色'] = '員工'; // 預設角色
+  update_(t, u._row, patch);
+  return { userId: u['LINE userId'], status: patch['審核狀態'] };
+}
+
+function setUserRoles_(req, user) {
+  const t = table_(SH.USERS);
+  const u = rows_(t).find(r => r['LINE userId'] === req.targetUserId);
+  if (!u) throw new AppError('USER_NOT_FOUND', '找不到員工');
+  const valid = rows_(table_(SH.ROLES)).map(r => String(r['角色名稱']).trim());
+  const roles = (Array.isArray(req.roles) ? req.roles : []).map(String).map(s => s.trim());
+  const bad = roles.filter(r => valid.indexOf(r) < 0);
+  if (bad.length) throw new AppError('BAD_REQUEST', '不存在的角色：' + bad.join('、'));
+  update_(t, u._row, { '角色': roles.join(', ') });
+  return { userId: u['LINE userId'], roles: roles };
+}
+
+// ───────────────────────────── 冪等請求紀錄 ─────────────────────────────
+
+function findRequest_(requestId) {
+  if (!requestId) return null;
+  const t = table_(SH.REQUESTS);
+  const hit = t.sh.getRange('A:A').createTextFinder(requestId).matchEntireCell(true).findNext();
+  if (!hit || hit.getRow() === 1) return null;
+  const v = t.sh.getRange(hit.getRow(), 1, 1, 5).getValues()[0];
+  return { requestId: v[0], action: v[1], userId: v[2], result: JSON.parse(v[3] || '{}') };
+}
+
+function saveRequest_(requestId, action, userId, result) {
+  append_(table_(SH.REQUESTS), {
+    'RequestID': requestId, '動作': action, '操作人UserID': userId,
+    '結果': JSON.stringify(result), '建立時間': new Date(),
+  });
+}
+
+// ───────────────────────────── 試算表工具 ─────────────────────────────
+
+const tableCache_ = {};
+
+// 每次請求一開始批次讀取的工作表（請求紀錄、系統日誌不在內）
+const PRELOAD = [SH.PRODUCTS, SH.CATEGORIES, SH.LEDGER, SH.BATCHES, SH.SESSIONS, SH.COUNTS, SH.USERS, SH.ROLES];
+
+/**
+ * 用 Sheets 進階服務一次讀取多張表（一個 API 呼叫），比逐張讀快很多。
+ * 若沒有啟用進階服務，就略過，之後 rows_() 會自動改用 SpreadsheetApp 逐張讀取。
+ */
+function preload_() {
+  if (typeof Sheets === 'undefined') return;
+  const ss = SpreadsheetApp.getActive();
+  const res = Sheets.Spreadsheets.Values.batchGet(ss.getId(), {
+    ranges: PRELOAD.map(n => "'" + n + "'"),
+    valueRenderOption: 'UNFORMATTED_VALUE',
+    dateTimeRenderOption: 'SERIAL_NUMBER',
+  });
+  (res.valueRanges || []).forEach((vr, i) => {
+    const name = PRELOAD[i];
+    const vals = vr.values || [];
+    const headers = (vals[0] || []).map(h => String(h).trim());
+    const isDate = headers.map(h => /時間$/.test(h));
+    const rows = [];
+    let last = 1;
+    for (let r = 1; r < vals.length; r++) {
+      const v = vals[r] || [];
+      if (v[0] === '' || v[0] == null) continue;
+      last = r + 1;
+      const o = { _row: r + 1 };
+      headers.forEach((h, j) => {
+        if (!h) return;
+        let x = v[j] == null ? '' : v[j];
+        if (isDate[j] && typeof x === 'number') x = serialToDate_(x);
+        o[h] = x;
+      });
+      rows.push(o);
+    }
+    const sh = ss.getSheetByName(name);
+    if (!sh) throw new AppError('INTERNAL_ERROR', '找不到工作表：' + name);
+    tableCache_[name] = { sh: sh, name: name, headers: headers, _rows: rows, _last: last };
+  });
+}
+
+/** 清掉暫存並重新批次讀取（寫入動作取得鎖之後呼叫） */
+function refresh_() {
+  Object.keys(tableCache_).forEach(k => delete tableCache_[k]);
+  preload_();
+}
+
+/** 試算表日期序號 → Date（試算表時區固定為 Asia/Taipei，UTC+8，無日光節約） */
+function serialToDate_(serial) {
+  return new Date(Math.round((serial - 25569) * 86400000) - 8 * 3600000);
+}
+
+function table_(name) {
+  if (tableCache_[name]) return tableCache_[name];
+  const sh = SpreadsheetApp.getActive().getSheetByName(name);
+  if (!sh) throw new AppError('INTERNAL_ERROR', '找不到工作表：' + name);
+  const headers = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(h => String(h).trim());
+  return (tableCache_[name] = { sh: sh, name: name, headers: headers });
+}
+
+/** 以 A 欄判斷最後一筆資料（避開 ARRAYFORMULA 造成 getLastRow 偏大） */
+function lastRow_(sh) {
+  const n = sh.getLastRow();
+  if (n < 2) return 1;
+  const vals = sh.getRange(2, 1, n - 1, 1).getValues();
+  for (let i = vals.length - 1; i >= 0; i--) if (vals[i][0] !== '') return i + 2;
+  return 1;
+}
+
+function rows_(t) {
+  if (t._rows) return t._rows; // 同一次請求內重複讀取直接用暫存，寫入時會清掉
+  const last = lastRowOf_(t);
+  if (last < 2) return (t._rows = []);
+  const vals = t.sh.getRange(2, 1, last - 1, t.headers.length).getValues();
+  const out = [];
+  vals.forEach((v, i) => {
+    if (v[0] === '') return;
+    const o = { _row: i + 2 };
+    t.headers.forEach((h, j) => { if (h) o[h] = v[j]; });
+    out.push(o);
+  });
+  return (t._rows = out);
+}
+
+function lastRowOf_(t) {
+  if (t._last == null) t._last = lastRow_(t.sh);
+  return t._last;
+}
+
+function append_(t, obj) {
+  const row = lastRowOf_(t) + 1;
+  if (row > t.sh.getMaxRows()) t.sh.insertRowsAfter(t.sh.getMaxRows(), 200);
+  writeCells_(t, row, obj);
+  t._last = row;
+  t._rows = null;
+  return row;
+}
+
+function update_(t, row, obj) {
+  writeCells_(t, row, obj);
+  t._rows = null;
+}
+
+/** 只寫入 obj 有的欄位，分段寫，不碰其他欄（例如商品資料的目前庫存公式） */
+function writeCells_(t, row, obj) {
+  Object.keys(obj).forEach(k => {
+    if (t.headers.indexOf(k) < 0) throw new AppError('INTERNAL_ERROR', t.name + ' 缺少欄位：' + k);
+  });
+  let start = -1;
+  let buf = [];
+  const flush = () => {
+    if (start >= 0) t.sh.getRange(row, start + 1, 1, buf.length).setValues([buf]);
+    start = -1; buf = [];
+  };
+  t.headers.forEach((h, j) => {
+    if (h && Object.prototype.hasOwnProperty.call(obj, h)) {
+      if (start < 0) start = j;
+      buf.push(obj[h] == null ? '' : obj[h]);
+    } else {
+      flush();
+    }
+  });
+  flush();
+}
+
+function withLock_(fn) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(LOCK_WAIT_MS)) throw new AppError('SYSTEM_BUSY', '系統忙碌中，請稍後再試');
+  try {
+    const r = fn();
+    SpreadsheetApp.flush();
+    return r;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// ───────────────────────────── 小工具 ─────────────────────────────
+
+function AppError(code, message, data) {
+  this.code = code;
+  this.message = message;
+  this.data = data || null;
+}
+AppError.prototype = Object.create(Error.prototype);
+
+function json_(o) {
+  return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function fmt_(d) {
+  return d instanceof Date ? Utilities.formatDate(d, TZ, 'yyyy-MM-dd HH:mm:ss') : (d || '');
+}
+
+function newId_(prefix) {
+  return prefix + '-' + Utilities.formatDate(new Date(), TZ, 'yyyyMMdd-HHmmss') + '-' +
+    Utilities.getUuid().replace(/-/g, '').slice(0, 4).toUpperCase();
+}
+
+function intIn_(v, min, max, label) {
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new AppError('INVALID_QUANTITY', label + '必須是 ' + min + '～' + max + ' 的整數');
+  }
+  return n;
+}
+
+function str_(v, maxLen) {
+  return v == null ? '' : String(v).trim().slice(0, maxLen);
+}
+
+/** 防公式注入：使用者輸入的文字若以 = + - @ 開頭，前面加 ' 存成純文字 */
+function safe_(v) {
+  return typeof v === 'string' && /^[=+\-@]/.test(v) ? "'" + v : v;
+}
+
+function log_(level, action, requestId, userId, code, message, ms) {
+  if (level === 'INFO') return; // 只記警告與錯誤；寫入動作已有「請求紀錄」可查
+  const t = table_(SH.LOGS);
+  const rec = {
+    '時間': new Date(), '等級': level, '動作': action || '', 'RequestID': requestId || '',
+    '操作人UserID': userId || '', '錯誤代碼': code || '', '訊息': safe_(String(message || '').slice(0, 500)), '執行毫秒': ms,
+  };
+  t.sh.appendRow(t.headers.map(h => (h in rec ? rec[h] : ''))); // appendRow 本身是原子操作，不需要鎖
+}
+
+// ───────────────────────────── 安裝與檢查 ─────────────────────────────
+
+/** 第一次部署前在編輯器手動執行一次：建立「請求紀錄」頁籤並檢查所有欄位 */
+function setup() {
+  const ss = SpreadsheetApp.getActive();
+  ss.setSpreadsheetTimeZone(TZ);
+  if (!ss.getSheetByName(SH.REQUESTS)) {
+    const sh = ss.insertSheet(SH.REQUESTS);
+    sh.getRange(1, 1, 1, 5).setValues([REQUIRED_HEADERS[SH.REQUESTS]]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+    sh.getRange('E:E').setNumberFormat('yyyy-mm-dd hh:mm:ss');
+    sh.hideSheet();
+  }
+  const problems = [];
+  Object.keys(REQUIRED_HEADERS).forEach(name => {
+    const sh = ss.getSheetByName(name);
+    if (!sh) { problems.push('缺少工作表：' + name); return; }
+    const headers = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(h => String(h).trim());
+    REQUIRED_HEADERS[name].forEach(h => { if (headers.indexOf(h) < 0) problems.push(name + ' 缺少欄位：' + h); });
+  });
+  const roleHeaders = table_(SH.ROLES).headers;
+  Object.keys(PERM).forEach(k => { if (roleHeaders.indexOf(PERM[k]) < 0) problems.push('角色權限 缺少權限欄：' + PERM[k]); });
+  if (problems.length) throw new Error('設定檢查未通過：\n' + problems.join('\n'));
+  Logger.log('設定檢查通過');
+}
+
+/** 開發用：在編輯器執行，模擬一次請求並印出結果（AUTH_MODE 需為 DEV） */
+function devTest() {
+  const call = body => JSON.parse(doPost({ postData: { contents: JSON.stringify(body) } }).getContent());
+  Logger.log(call({ action: 'me', devUserId: 'dev-owner', devUserName: '開發測試' }));
+  Logger.log(call({ action: 'lookup', devUserId: 'dev-owner', qrCode: 'SPA-AE-001' }));
+}
