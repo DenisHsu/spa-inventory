@@ -335,6 +335,7 @@ document.addEventListener('click', e => {
   else if (a === 'pqr') productQrBox();
   else if (a === 'pdl') { const d = S.curProduct; if (d) downloadLabel(d.qrCode || 'SPA-' + d.productId, d.productId, d.name, d.spec); }
   else if (a === 'regen') regenQr(arg);
+  else if (a === 'bulkqr') bulkQr(arg);
   else if (a === 'qty') { const [i, d] = arg.split(':').map(Number); cartQty(i, d); }
 });
 document.addEventListener('change', e => { const el = e.target.closest('[data-cart]'); if (el) cartSet(Number(el.dataset.cart), el.value); });
@@ -376,7 +377,9 @@ function viewSale() {
   V('<div class="card" id="custCard"></div>' +
     '<div class="card"><button class="btn" id="scanBtn">📷 開始掃描</button>' +
     '<div class="row" style="margin-top:10px"><input id="manual" class="grow" placeholder="輸入商品ID，例如 AE-01" autocapitalize="characters"><button class="btn small" id="addBtn">加入</button></div></div>' +
-    '<div class="card"><div class="row"><h3 class="grow" style="margin:0">本次銷貨</h3><button class="btn small secondary" id="clearBtn">清空</button></div><div id="cart" style="margin-top:8px"></div><button class="btn" id="submitBtn">確認銷貨</button></div>' +
+    '<div class="card"><div class="row"><h3 class="grow" style="margin:0">本次銷貨</h3><button class="btn small secondary" id="clearBtn">清空</button></div><div id="cart" style="margin-top:8px"></div>' +
+    '<label class="f" for="saleNote">備註（選填）</label><input id="saleNote" maxlength="100" autocomplete="off" placeholder="例如：生日禮、贈品、代家人購買">' +
+    '<button class="btn" id="submitBtn">確認銷貨</button></div>' +
     '<div class="card"><h3>送出紀錄</h3><div id="queueList">' + queueHtml() + '</div></div>');
   renderCustomer(); renderCart();
   $('scanBtn').onclick = () => { if (!needCustomer()) scanContinuous('銷貨：' + S.customer + (S.customerName ? ' ' + S.customerName : ''), addToCart).then(renderCart); };
@@ -457,7 +460,10 @@ function submitCart() {
   inputs.forEach((el, i) => { const n = parseInt(el.value, 10); if (S.cart[i] && n >= 1) S.cart[i].quantity = Math.min(n, 9999); });
   if (!S.cart.length) return;
   if (needCustomer()) return;
-  S.cart.forEach(l => enqueue({ kind: 'sale', customerId: S.customer, customerName: S.customerName, productId: l.productId, name: l.name, quantity: l.quantity }));
+  const noteEl = $('saleNote');
+  const note = noteEl ? noteEl.value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 100) : '';
+  S.cart.forEach(l => enqueue({ kind: 'sale', customerId: S.customer, customerName: S.customerName, productId: l.productId, name: l.name, quantity: l.quantity, note }));
+  if (noteEl) noteEl.value = '';
   toast('客戶 ' + S.customer + ' ' + S.customerName + '：已送出 ' + S.cart.length + ' 項，背景處理中', 'ok');
   S.cart = []; S.customer = ''; S.customerName = ''; // 一位客戶結帳完就清空，避免下一位記錯人
   renderCustomer(); renderCart(); renderQueueAreas();
@@ -604,7 +610,7 @@ function stockCard(d, cached) {
   html += '</div>';
   if (d.recent) {
     html += '<div class="card"><h3>最近異動</h3>' + (d.recent.length ? d.recent.map(t => '<div class="line"><div class="row"><div class="grow"><b>' + h(t.type) + '</b> ' +
-      (t.change > 0 ? '+' : '') + h(t.change) + '<div class="muted">' + h(t.time) + ' · ' + h(t.by) + '</div></div>' +
+      (t.change > 0 ? '+' : '') + h(t.change) + '<div class="muted">' + h(t.time) + ' · ' + h(t.by) + '</div>' + (t.note ? '<div class="muted">📝 ' + h(t.note) + '</div>' : '') + '</div>' +
       (t.status === '已沖銷' ? '<span class="badge b-err">已沖銷</span>' : '') + '</div></div>').join('') : '<div class="muted">沒有異動</div>') + '</div>';
   }
   if (!cached && d.productId) html += '<div class="card" id="pqrBox"><button class="btn secondary" data-act="pqr" style="margin-top:0">🏷️ QR Code 標籤（遺失可重新下載／產生）</button></div>';
@@ -619,23 +625,49 @@ function productQrBox() {
     '<div class="muted" style="margin-top:8px">QR 內容固定為 ' + h(code) + '，重印的標籤和舊標籤都能掃</div></div>' +
     qrSavedLine(d.qrSaved) +
     '<button class="btn" data-act="pdl">⬇️ 下載標籤圖片</button><button class="btn secondary" data-act="print">列印</button>' +
-    (can('新增商品') ? '<button class="btn secondary" data-act="regen" data-arg="product">🔄 重新產生並存到雲端硬碟</button>' : '');
+    (can('新增商品') ? regenBtn('product', d.qrSaved) : '');
+}
+const regenLabel = saved => saved ? '🔄 重新產生並存到雲端硬碟' : '💾 存到雲端硬碟';
+const regenBtn = (kind, saved) => '<button class="btn secondary" data-act="regen" data-arg="' + kind + '" data-saved="' + (saved ? 1 : 0) + '">' + regenLabel(saved) + '</button>';
+/** 一鍵把「QR圖片」空白的商品／客戶 QR 存到雲端硬碟（後端每次約 15 秒，自動接著做直到完成） */
+const bulkQrCard = kind => '<div class="card"><h3>' + (kind === 'product' ? '商品' : '客戶') + ' QR Code 雲端存檔</h3>' +
+  '<div class="muted">把還沒存檔的 QR Code 全部存到雲端硬碟「' + (kind === 'product' ? '商品QRCode' : '客戶QRCode') + '」資料夾</div>' +
+  '<button class="btn secondary" data-act="bulkqr" data-arg="' + kind + '">💾 存檔缺少的 QR Code</button><div id="bulkRes"></div></div>';
+async function bulkQr(kind) {
+  const btn = document.querySelector('[data-act=bulkqr]'), out = $('bulkRes');
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  let done = 0, left = null;
+  try {
+    for (let i = 0; i < 30; i++) {
+      btn.textContent = '存檔中…' + (left != null ? '（已存 ' + done + ' 張，剩 ' + left + ' 張）' : '');
+      const r = await api('syncMissingQr', { kind });
+      if (!r.ok) { feedback(false); out.innerHTML = '<div class="alert err" style="margin-top:10px">' + h(errText(r)) + (done ? '<br>這次已存 ' + done + ' 張' : '') + '</div>'; return; }
+      done += r.data.created; left = r.data.remaining;
+      if (left === 0) break;
+    }
+    feedback(true);
+    out.innerHTML = '<div class="alert ok" style="margin-top:10px">' + (done ? '✓ 已存 ' + done + ' 張 QR Code 到雲端硬碟' : '✓ 全部都已存檔，沒有缺少的') +
+      (left ? '<br><span style="font-weight:400">還有 ' + left + ' 張，請再按一次</span>' : '') + '</div>';
+  } finally { btn.disabled = false; btn.textContent = '💾 存檔缺少的 QR Code'; }
 }
 const qrSavedLine = saved => '<div class="kv" style="margin-top:8px;text-align:left"><div class="k">雲端硬碟</div><div class="v" id="qrStatus">' +
-  (saved ? '✓ 已存檔' : '<span style="color:var(--warn)">尚未存檔（系統會自動補上，也可以按下方重新產生）</span>') + '</div></div>';
+  (saved ? '✓ 已存檔' : '<span style="color:var(--warn)">尚未存檔（系統會自動補上，也可以按下方「存到雲端硬碟」）</span>') + '</div></div>';
 /** 重新產生 QR 圖檔：存一份新的 PNG 到雲端硬碟，舊檔移到垃圾桶；QR 內容不變 */
 async function regenQr(kind) {
   const d = kind === 'product' ? S.curProduct : CUST.current; if (!d) return;
-  const id = kind === 'product' ? d.productId : d.customerId;
+  const id = kind === 'product' ? (d.qrCode || d.productId) : d.customerId; // 商品用 QR編碼（舊資料的商品ID 可能不是標準格式）
   const btn = document.querySelector('[data-act=regen]'); if (btn) { btn.disabled = true; btn.textContent = '產生中…'; }
   const r = await api('regenerateQr', { kind, id }, { requestId: uid() });
-  if (btn) { btn.disabled = false; btn.textContent = '🔄 重新產生並存到雲端硬碟'; }
+  if (btn) { btn.disabled = false; btn.textContent = regenLabel(true); }
   if (!r.ok) { feedback(false); return toast(errText(r), 'err', 4000); }
   feedback(true);
   d.qrSaved = !!r.data.qrSaved;
   const st = $('qrStatus');
-  if (st) st.innerHTML = r.data.qrSaved ? '✓ 已重新產生（' + h((r.data.savedAt || '').slice(11)) + '），舊檔已移到垃圾桶' : '<span style="color:var(--warn)">已排入產生，稍後會自動存檔</span>';
-  toast(r.data.qrSaved ? '✓ 已重新產生 QR Code 並存到雲端硬碟' : '已送出，稍後會自動存檔', 'ok');
+  const had = btn && btn.dataset.saved === '1';
+  if (st) st.innerHTML = r.data.qrSaved ? '✓ 已存檔（' + h((r.data.savedAt || '').slice(11)) + '）' + (had ? '，舊檔已移到垃圾桶' : '') : '<span style="color:var(--warn)">已排入產生，稍後會自動存檔</span>';
+  if (btn && r.data.qrSaved) btn.dataset.saved = '1';
+  toast(r.data.qrSaved ? '✓ QR Code 已存到雲端硬碟' : '已送出，稍後會自動存檔', 'ok');
 }
 
 // ─────────────── 客戶消費紀錄 ───────────────
@@ -663,7 +695,8 @@ function custList() {
     '<div class="row" style="margin-top:10px"><select id="cst" class="grow">' +
     [['all', '全部客戶'], ['active', '只看啟用'], ['disabled', '只看停用']].map(o => '<option value="' + o[0] + '"' + (CUST.status === o[0] ? ' selected' : '') + '>' + o[1] + '</option>').join('') +
     '</select><button class="btn small secondary" id="cscan">📷 掃 QR</button></div>' +
-    '<div class="muted" style="margin-top:8px">輸入數字查電話；輸入文字查姓名（% 代表任意字、_ 代表一個字）</div></div><div id="cres"></div>');
+    '<div class="muted" style="margin-top:8px">輸入數字查電話；輸入文字查姓名（% 代表任意字、_ 代表一個字）</div></div><div id="cres"></div>' +
+    (can('客戶管理') ? bulkQrCard('customer') : ''));
   const run = async () => {
     CUST.q = $('cq').value.trim(); CUST.status = $('cst').value;
     $('cres').innerHTML = '<div class="card center"><div class="spinner"></div></div>';
@@ -715,7 +748,7 @@ function custQrCard(c) {
     '<div class="muted" style="margin-top:8px">也可以長按圖片儲存</div>' +
     qrSavedLine(c.qrSaved) +
     '<button class="btn" data-act="cdl">⬇️ 下載 QR Code</button><button class="btn secondary" data-act="print">列印</button>' +
-    (can('客戶管理') ? '<button class="btn secondary" data-act="regen" data-arg="customer">🔄 重新產生並存到雲端硬碟</button>' : '') + '</div>';
+    (can('客戶管理') ? regenBtn('customer', c.qrSaved) : '') + '</div>';
 }
 
 /** 新增（c=null）或修改客戶 */
@@ -814,7 +847,7 @@ function custHistory(prefill) {
         '<div class="muted">' + h(p.productId) + ' · 最後購買 ' + h(p.lastPurchased) + '</div></div>' +
         '<div style="text-align:right"><b style="font-size:20px">' + h(p.quantity) + '</b><div class="muted">' + h(p.times) + ' 次</div></div></div></div>').join('') + '</div>' +
       '<div class="card"><h3>最近購買明細</h3>' + d.recent.map(l => '<div class="line"><div class="row"><div class="grow">' + h(l.name) + ' × ' + h(l.quantity) +
-        '<div class="muted">' + h(l.time) + ' · ' + h(l.by) + '</div></div></div></div>').join('') + '</div>';
+        '<div class="muted">' + h(l.time) + ' · ' + h(l.by) + '</div>' + (l.note ? '<div class="muted">📝 ' + h(l.note) + '</div>' : '') + '</div></div></div>').join('') + '</div>';
   };
   $('hgo').onclick = () => q();
   $('cid').onkeydown = e => { if (e.key === 'Enter') q(); };
@@ -832,7 +865,8 @@ function viewNew() {
     '<div class="grow"><label class="f">庫存單位 *</label><input id="unit" maxlength="10" placeholder="瓶、包、個"></div></div>' +
     '<label class="f">安全庫存</label><input id="safety" type="number" inputmode="numeric" min="0" value="0">' +
     '<label class="f">備註</label><input id="note" maxlength="200">' +
-    '<button class="btn" id="okBtn">建立商品並產生 QR Code</button><div id="res"></div></div>');
+    '<button class="btn" id="okBtn">建立商品並產生 QR Code</button><div id="res"></div></div>' +
+    bulkQrCard('product'));
   $('okBtn').onclick = async () => {
     const body = { category: $('cat').value, name: $('name').value.trim(), spec: $('spec').value, unit: $('unit').value.trim(),
       safetyStock: parseInt($('safety').value || '0', 10), note: $('note').value };
@@ -843,16 +877,17 @@ function viewNew() {
     feedback(true);
     S.products.push({ productId: r.data.productId, qrCode: r.data.qrCode, name: body.name, unit: body.unit, spec: body.spec, stock: 0, safetyStock: body.safetyStock, level: '缺貨' });
     setProducts(S.products);
-    showLabel(r.data.productId, r.data.qrCode, body.name, body.spec);
+    showLabel(r.data.productId, r.data.qrCode, body.name, body.spec, r.data.qrSaved);
   };
 }
 function qrDataUrl(text, cell) {
   const q = qrcode(0, 'M'); q.addData(text); q.make();
   return q.createDataURL(cell || 8, 4);
 }
-function showLabel(id, code, name, spec) {
+function showLabel(id, code, name, spec, saved) {
   const url = qrDataUrl(code);
-  V('<div class="alert ok">✓ 已建立商品 ' + h(id) + '<br><span style="font-weight:400">新商品庫存為 0，請用「進貨」登記數量</span></div>' +
+  V('<div class="alert ok">✓ 已建立商品 ' + h(id) + '<br><span style="font-weight:400">新商品庫存為 0，請用「進貨」登記數量<br>' +
+    (saved ? 'QR Code 已存到雲端硬碟「商品QRCode」資料夾' : 'QR Code 稍後會自動存到雲端硬碟') + '</span></div>' +
     '<div class="card center"><div id="print-area"><div class="label-box"><img id="qrImg" src="' + url + '" alt="QR"><div class="n">' + h(name) + '</div>' +
     '<div class="c">' + h(id) + (spec ? ' · ' + h(spec) : '') + '</div></div></div>' +
     '<div class="muted" style="margin-top:8px">也可以長按圖片儲存</div>' +

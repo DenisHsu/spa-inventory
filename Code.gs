@@ -96,6 +96,7 @@ const ACTIONS = {
   customerCreate:    { perm: PERM.CUSTOMER_MANAGE, write: true },
   customerUpdate:    { perm: PERM.CUSTOMER_MANAGE, write: true },
   regenerateQr:      { perm: null, write: true }, // 商品需「新增商品」、客戶需「客戶管理」，在函式內檢查
+  syncMissingQr:     { perm: null },               // 同上；自己處理鎖（產生圖檔時不佔用鎖）
   lookup:            { perm: null },
   stockQuery:        { perm: null },
   getTransactionStatus: { perm: null },
@@ -232,6 +233,7 @@ const HANDLERS = {
   customerCreate: (req, user) => customerCreate_(req, user),
   customerUpdate: (req, user) => customerUpdate_(req, user),
   regenerateQr: (req, user) => regenerateQr_(req, user),
+  syncMissingQr: (req, user) => syncMissingQr_(req, user),
   customerLookup: (req, user) => {
     if (user.perms.indexOf(PERM.SALE) < 0 && user.perms.indexOf(PERM.CUSTOMER_VIEW) < 0) throw new AppError('PERMISSION_DENIED', '沒有查詢客戶的權限');
     const c = findCustomer_(customerId_(req.customerId));
@@ -242,7 +244,7 @@ const HANDLERS = {
     return rows_(table_(SH.LEDGER)).slice(-n).reverse().map(r => ({
       txId: r['異動ID'], time: fmt_(r['異動時間']), type: r['異動類型'], productId: r['商品ID'],
       name: r['商品名稱'], quantity: r['數量'], change: r['庫存變化'], by: r['操作人'],
-      status: r['狀態'], note: r['原因/備註'], ref: r['關聯ID/單號'],
+      status: r['狀態'], note: String(r['原因/備註'] || '').replace(/^'/, ''), ref: r['關聯ID/單號'],
     }));
   },
   lookup: (req) => lookup_(req),
@@ -465,7 +467,7 @@ function stockQuery_(req) {
   const pending = rows_(table_(SH.COUNTS)).find(c => c['商品ID'] === id && c['狀態'] === '待核准');
   const recent = mine.slice(-5).reverse().map(r => ({
     time: fmt_(r['異動時間']), type: r['異動類型'], quantity: r['數量'], change: r['庫存變化'],
-    by: r['操作人'], status: r['狀態'], txId: r['異動ID'],
+    by: r['操作人'], status: r['狀態'], txId: r['異動ID'], note: String(r['原因/備註'] || '').replace(/^'/, ''),
   }));
   return productView_(p, {
     active: p['啟用狀態'] === '是',
@@ -664,7 +666,13 @@ function customerUpdate_(req, user) {
   if (patch['電話'] !== undefined) textCell_(t, r._row, '電話');
   update_(t, r._row, onlyExisting_(t, patch));
   const url = String(r['QR圖片'] || '');
-  if (patch['客戶名稱'] && url) AFTER_LOCK_.push(() => renameQrFile_(url, id + ' ' + newName));
+  if (patch['客戶名稱'] && url) AFTER_LOCK_.push(() => {
+    const fileName = renameQrFile_(url, id + ' ' + newName);
+    if (fileName) withLock_(() => {
+      const ct = table_(SH.CUSTOMERS), iName = ct.headers.indexOf('QR圖檔名稱'), iId = ct.headers.indexOf('客戶ID');
+      if (iName >= 0 && String(ct.sh.getRange(r._row, iId + 1).getValue()).trim().toUpperCase() === id) ct.sh.getRange(r._row, iName + 1).setValue(fileName);
+    });
+  });
   if (!url) AFTER_LOCK_.push(result => { if (saveCustomerQr_(id, newName, r._row) && result) result.qrSaved = true; });
   const after = Object.assign({}, r, patch, { '客戶名稱': newName });
   return Object.assign(customerView_(after, user), { changed: changes });
@@ -675,9 +683,9 @@ function customerUpdate_(req, user) {
  * overwrite=false：該列已有連結就不覆蓋（新增時用）；true：換成新檔，舊檔移到垃圾桶（重新產生時用）
  * 失敗就丟出錯誤，由呼叫端記錄；排程 syncQrCodes 之後會補。
  */
-function saveQr_(kind, id, label, row, overwrite) {
+function saveQr_(kind, id, label, row, overwrite, qrText) {
   const folder = qrFolder_(kind);
-  const text = kind === 'product' ? 'SPA-' + id : CUSTOMER_QR_PREFIX + id;
+  const text = qrText || (kind === 'product' ? 'SPA-' + id : CUSTOMER_QR_PREFIX + id);
   const file = folder.createFile(qrPng_(text, safeFileName_(id + ' ' + (label || ''))));
   const url = file.getUrl();
   let old = '';
@@ -689,6 +697,8 @@ function saveQr_(kind, id, label, row, overwrite) {
     old = String(t.sh.getRange(row, iQr + 1).getValue() || '');
     if (old && !overwrite) { old = ''; return; }
     t.sh.getRange(row, iQr + 1).setValue(url);
+    const iName = t.headers.indexOf('QR圖檔名稱');
+    if (iName >= 0) t.sh.getRange(row, iName + 1).setValue(file.getName());
   });
   if (old && old !== url) trashOldQr_(old, folder);
   return url;
@@ -716,14 +726,16 @@ function saveCustomerQr_(id, name, row) { return saveQr_('customer', id, name, r
 function regenerateQr_(req, user) {
   const kind = req.kind === 'product' ? 'product' : req.kind === 'customer' ? 'customer' : null;
   if (!kind) throw new AppError('BAD_REQUEST', 'kind 必須是 product 或 customer');
-  let id, label, row, t, r;
+  let id, label, row, t, r, qrText;
   if (kind === 'product') {
     requirePerm_(user, PERM.PRODUCT_CREATE);
     const raw = String(req.id == null ? '' : req.id).trim().toUpperCase().replace(/\s+/g, '');
     r = productByQr_(raw.indexOf('SPA-') === 0 ? raw : 'SPA-' + raw);
     id = String(r['商品ID']).trim().toUpperCase(); label = r['商品名稱'];
     t = table_(SH.PRODUCTS);
-    if (r['QR編碼'] !== 'SPA-' + id) update_(t, r._row, { 'QR編碼': 'SPA-' + id });
+    // 舊資料的 QR編碼 可能和商品ID 不同（例如 SPA-A-68），以實際掃描的 QR編碼 為準；空白才補
+    if (!r['QR編碼']) update_(t, r._row, { 'QR編碼': 'SPA-' + id });
+    qrText = String(r['QR編碼'] || 'SPA-' + id);
   } else {
     requirePerm_(user, PERM.CUSTOMER_MANAGE);
     id = customerId_(req.id);
@@ -741,10 +753,31 @@ function regenerateQr_(req, user) {
   cache.put(key, '1', 30);
   row = r._row;
   AFTER_LOCK_.push(result => {
-    saveQr_(kind, id, label, row, true);
+    saveQr_(kind, id, label, row, true, qrText);
     if (result) { result.qrSaved = true; result.savedAt = fmt_(new Date()); }
   });
-  return { kind: kind, id: id, name: String(label || ''), qrCode: kind === 'product' ? 'SPA-' + id : CUSTOMER_QR_PREFIX + id, qrSaved: false };
+  return { kind: kind, id: id, name: String(label || ''), qrCode: qrText || CUSTOMER_QR_PREFIX + id, qrSaved: false };
+}
+
+/**
+ * 從 LINE 一鍵把「QR圖片」空白的商品（或客戶）QR 存到雲端硬碟。
+ * 每次約 15 秒、最多 40 張，回傳剩餘張數，前端會自動接著呼叫直到 0。
+ * 同一時間只允許一個人在跑，避免兩邊各產生一份檔案。
+ */
+function syncMissingQr_(req, user) {
+  const kind = req.kind === 'customer' ? 'customer' : 'product';
+  requirePerm_(user, kind === 'product' ? PERM.PRODUCT_CREATE : PERM.CUSTOMER_MANAGE);
+  const cache = CacheService.getScriptCache();
+  const key = 'qrsync:running';
+  if (cache.get(key)) throw new AppError('BUSY', '有人正在產生 QR Code，請稍後再試');
+  cache.put(key, user.userId, 60);
+  try {
+    const r = syncQrCodes({ kind: kind, budgetMs: 15000, quiet: true });
+    if (r.created === 0 && r.remaining > 0) throw new AppError('QR_SAVE_FAILED', '無法存到雲端硬碟，請到「系統日誌」查看原因');
+    return { kind: kind, created: r.created, remaining: r.remaining, total: r.total };
+  } finally {
+    cache.remove(key);
+  }
 }
 
 /**
@@ -781,7 +814,36 @@ function checkQrFiles() {
 
 function renameQrFile_(url, name) {
   const m = String(url).match(/\/d\/([\w-]{10,})/);
-  if (m) DriveApp.getFileById(m[1]).setName(safeFileName_(name) + '.png');
+  if (!m) return '';
+  const fileName = safeFileName_(name) + '.png';
+  DriveApp.getFileById(m[1]).setName(fileName);
+  return fileName;
+}
+
+/**
+ * 依「QR圖片」的連結，到雲端硬碟讀出實際檔名，填到「QR圖檔名稱」欄（商品與客戶）。
+ * 找不到的檔案標示「（檔案不存在）」，可再用「檢查遺失的 QR 圖檔並補回」重新產生。
+ */
+function fillQrFileNames() {
+  const out = [];
+  withLock_(() => {
+    refresh_();
+    [SH.PRODUCTS, SH.CUSTOMERS].forEach(name => {
+      const t = table_(name);
+      if (t.headers.indexOf('QR圖檔名稱') < 0) return;
+      let n = 0;
+      rows_(t).forEach(r => {
+        const m = String(r['QR圖片'] || '').match(/\/d\/([\w-]{10,})/);
+        if (!m) return;
+        let fileName;
+        try { const f = DriveApp.getFileById(m[1]); fileName = f.isTrashed() ? '（檔案在垃圾桶）' : f.getName(); } catch (e) { fileName = '（檔案不存在）'; }
+        if (r['QR圖檔名稱'] !== fileName) { update_(t, r._row, { 'QR圖檔名稱': fileName }); n++; }
+      });
+      out.push(name + ' ' + n + ' 筆');
+    });
+  });
+  notify_('QR 圖檔名稱已更新：' + out.join('、'));
+  return out;
 }
 
 /**
@@ -800,7 +862,7 @@ function customerHistory_(req) {
     it.quantity += Number(r['數量']) || 0;
     it.times += 1;
     if (t instanceof Date && (!it.last || t > it.last)) it.last = t;
-    lines.push({ time: t, productId: id, name: r['商品名稱'], quantity: r['數量'], by: r['操作人'] });
+    lines.push({ time: t, productId: id, name: r['商品名稱'], quantity: r['數量'], by: r['操作人'], note: String(r['原因/備註'] || '').replace(/^'/, '') });
   });
   const products = Object.keys(items).map(k => items[k])
     .sort((a, b) => (b.last ? b.last.getTime() : 0) - (a.last ? a.last.getTime() : 0))
@@ -941,15 +1003,19 @@ function createProduct_(req, user) {
   do { seq += 1; id = code + '-' + String(seq).padStart(width, '0'); } while (products.some(p => p['商品ID'] === id));
   const qr = 'SPA-' + id;
 
-  append_(pt, onlyExisting_(pt, {
+  const row = append_(pt, onlyExisting_(pt, {
     '商品ID': id, 'QR編碼': qr, '商品名稱': safe_(name), '分類': cat['分類名稱'],
     '規格/容量': safe_(str_(req.spec, 30)), '庫存單位': safe_(unit),
     '期初庫存': 0, '安全庫存': safety, '供應商': safe_(str_(req.supplier, 40)),
     '儲位': safe_(str_(req.location, 30)), '啟用狀態': '是', '備註': safe_(str_(req.note, 200)),
     '建立人': safe_(user.name), '建立時間': new Date(),
-  })); // QR 圖片由背景排程產生並存到雲端硬碟
+  }));
   update_(ct, cat._row, { '最後流水號': seq }); // 商品寫入成功後才推進流水號
-  return { productId: id, qrCode: qr, name: name, note: '新商品期初庫存為 0，請用「進貨」登記數量' };
+  // 釋放鎖之後立刻把 QR 存到雲端硬碟「商品QRCode」資料夾；失敗就留給排程補
+  AFTER_LOCK_.push(result => {
+    if (saveQr_('product', id, name, row, false) && result) result.qrSaved = true;
+  });
+  return { productId: id, qrCode: qr, name: name, qrSaved: false, note: '新商品期初庫存為 0，請用「進貨」登記數量' };
 }
 
 // ───────────────────────────── 盤點 ─────────────────────────────
@@ -1413,6 +1479,7 @@ function onOpen() {
   SpreadsheetApp.getUi().createMenu('進銷存')
     .addItem('產生缺少的 QR Code', 'syncQrCodes')
     .addItem('檢查遺失的 QR 圖檔並補回', 'checkQrFiles')
+    .addItem('更新 QR 圖檔名稱', 'fillQrFileNames')
     .addItem('安裝自動產生 QR（每 10 分鐘）', 'installQrTrigger')
     .addItem('移除自動產生 QR', 'removeQrTrigger')
     .addToUi();
@@ -1437,7 +1504,10 @@ function notify_(msg) {
  * 1) 補齊資料：商品沒有 QR編碼的補上 SPA-商品ID；客戶沒有客戶ID的自動編號（C0001…）、補上 QR編碼並檢查重複
  * 2) 為「QR圖片」還是空白的商品與客戶產生 PNG，存到雲端硬碟，並把檔案連結寫回試算表
  */
-function syncQrCodes() {
+function syncQrCodes(opts) {
+  opts = opts && typeof opts === 'object' && !opts.triggerUid && !opts.authMode ? opts : {}; // 排程呼叫時會傳入事件物件
+  const onlyKind = opts.kind === 'product' || opts.kind === 'customer' ? opts.kind : null;
+  const budgetMs = opts.budgetMs || 4 * 60 * 1000;
   const started = Date.now();
   // 第 1 步：在鎖內補齊編號（很快）
   withLock_(() => { refresh_(); fillProductCodes_(); fillCustomerCodes_(); });
@@ -1445,13 +1515,16 @@ function syncQrCodes() {
   // 第 2 步：產生圖檔（較慢，不佔用鎖，避免卡住 LINE 上的操作）
   refresh_();
   const jobs = [];
-  rows_(table_(SH.PRODUCTS)).forEach(p => {
+  // 商品：以「QR編碼」為準（就是實際被掃描的內容）。商品ID 不是標準格式（例如 AC-20B、4k、中文）的舊資料也一樣產生
+  const seenQr = {};
+  if (onlyKind !== 'customer') rows_(table_(SH.PRODUCTS)).forEach(p => {
     const id = String(p['商品ID']).trim().toUpperCase();
-    if (!p['QR圖片'] && PRODUCT_ID_RE.test(id) && p['QR編碼'] === 'SPA-' + id) {
-      jobs.push({ kind: 'product', id: id, text: p['QR編碼'], label: p['商品名稱'] });
-    }
+    const code = String(p['QR編碼'] || '').trim();
+    if (!id || p['QR圖片'] || !/^SPA-[\x21-\x7e]{1,40}$/.test(code) || code.indexOf(CUSTOMER_QR_PREFIX) === 0 || seenQr[code]) return;
+    seenQr[code] = 1;
+    jobs.push({ kind: 'product', id: id, text: code, label: p['商品名稱'] });
   });
-  rows_(table_(SH.CUSTOMERS)).forEach(c => {
+  if (onlyKind !== 'product') rows_(table_(SH.CUSTOMERS)).forEach(c => {
     const id = String(c['客戶ID']).trim().toUpperCase();
     if (!c['QR圖片'] && CUSTOMER_ID_RE.test(id) && c['QR編碼'] === CUSTOMER_QR_PREFIX + id && !c['檢查結果']) {
       jobs.push({ kind: 'customer', id: id, text: c['QR編碼'], label: c['客戶名稱'] });
@@ -1460,11 +1533,11 @@ function syncQrCodes() {
   const done = [];
   const folders = {};
   for (const j of jobs.slice(0, QR_BATCH_LIMIT)) {
-    if (Date.now() - started > 4 * 60 * 1000) break; // 預留時間，避免超過 6 分鐘上限
+    if (Date.now() - started > budgetMs) break; // 預留時間：排程 4 分鐘（上限 6 分鐘）；從 LINE 呼叫約 15 秒
     try {
       const folder = folders[j.kind] || (folders[j.kind] = qrFolder_(j.kind));
       const file = folder.createFile(qrPng_(j.text, safeFileName_(j.id + ' ' + (j.label || ''))));
-      done.push({ kind: j.kind, id: j.id, url: file.getUrl() });
+      done.push({ kind: j.kind, id: j.id, url: file.getUrl(), name: file.getName() });
     } catch (err) {
       log_('ERROR', 'syncQrCodes', '', '', 'QR_FILE_FAILED', j.kind + ' ' + j.id + '：' + (err && err.message), 0);
     }
@@ -1480,11 +1553,13 @@ function syncQrCodes() {
         const list = d.kind === 'product' ? pRows : cRows;
         const key = d.kind === 'product' ? '商品ID' : '客戶ID';
         const r = list.find(x => String(x[key]).trim().toUpperCase() === d.id);
-        if (r && !r['QR圖片']) update_(d.kind === 'product' ? pt : ct, r._row, { 'QR圖片': d.url });
+        const t = d.kind === 'product' ? pt : ct;
+        if (r && !r['QR圖片']) update_(t, r._row, onlyExisting_(t, { 'QR圖片': d.url, 'QR圖檔名稱': d.name }));
       });
     });
   }
   const left = jobs.length - done.length;
+  if (opts.quiet) return { created: done.length, remaining: left, total: jobs.length };
   notify_('QR Code：本次產生 ' + done.length + ' 張' + (left > 0 ? '，還有 ' + left + ' 張會在下次產生' : '，全部完成'));
   return { created: done.length, remaining: left };
 }
