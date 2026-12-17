@@ -25,6 +25,7 @@ const AUTH_FAIL_PER_MIN = 60;        // 全系統每分鐘驗證失敗上限，�
 const USER_REQ_PER_MIN = 120;        // 每位使用者每分鐘請求上限
 const MAX_PENDING_USERS = 20;        // 待審核人數上限，避免被大量註冊灌爆
 // 這些錯誤不寫進系統日誌（避免被惡意請求灌爆），改用計數
+const BLOCKED_KEYS = ['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'toJSON'];
 const NO_LOG_CODES = ['AUTH_REQUIRED', 'AUTH_EXPIRED', 'RATE_LIMITED', 'REGISTRATION_CLOSED'];
 
 const SH = {
@@ -146,14 +147,14 @@ function doPost(e) {
     const body = (e && e.postData && e.postData.contents) || '{}';
     if (body.length > MAX_BODY_CHARS) throw new AppError('BAD_REQUEST', '請求內容過大');
     try {
-      req = JSON.parse(body);
+      req = JSON.parse(body, (k, v) => (BLOCKED_KEYS.indexOf(k) >= 0 ? undefined : v));
       if (!req || typeof req !== 'object' || Array.isArray(req)) throw new Error('not object');
     } catch (err) {
       throw new AppError('BAD_REQUEST', '請求格式錯誤');
     }
     const action = String(req.action || '');
-    const def = ACTIONS[action];
-    if (!def) throw new AppError('BAD_REQUEST', '不支援的動作：' + action);
+    const def = Object.prototype.hasOwnProperty.call(ACTIONS, action) ? ACTIONS[action] : null;
+    if (!def || !Object.prototype.hasOwnProperty.call(HANDLERS, action)) throw new AppError('BAD_REQUEST', '不支援的動作：' + action);
     if (action === 'ping') return json_({ ok: true, data: { pong: true, time: fmt_(new Date()) } });
 
     // 身分驗證在鎖外面做（可能呼叫 LINE API）
@@ -528,10 +529,22 @@ function warehouse_(v) {
 
 /** 姓名／品名 LIKE：預設「包含」；% 任意多字、_ 一個字。只把 % _ 當萬用字元，其他字元跳脫（長度已限制 50） */
 function likeTester_(q) {
-  const pat = String(q).replace(/\s+/g, ' ').trim().toLowerCase();
+  const pat = String(q).replace(/\s+/g, ' ').trim().toLowerCase().replace(/%+/g, '%');
   if (!/[%_]/.test(pat)) return s => String(s || '').toLowerCase().indexOf(pat) >= 0;
-  const re = new RegExp('^' + pat.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*').replace(/_/g, '.') + '$');
-  return s => re.test(String(s || '').toLowerCase());
+  return s => likeMatch_(String(s || '').toLowerCase(), pat);
+}
+
+/** % = 任意多字、_ = 一個字；貪婪雙指標比對，最差 O(字串長 × 樣式長)，不會有回溯爆炸（ReDoS） */
+function likeMatch_(str, pat) {
+  let i = 0, j = 0, star = -1, mark = 0;
+  while (i < str.length) {
+    if (j < pat.length && (pat[j] === '_' || pat[j] === str[i])) { i++; j++; }
+    else if (j < pat.length && pat[j] === '%') { star = j++; mark = i; }
+    else if (star >= 0) { j = star + 1; i = ++mark; }
+    else return false;
+  }
+  while (j < pat.length && pat[j] === '%') j++;
+  return j === pat.length;
 }
 
 const PRODUCT_NAME_MAX = 60;
@@ -687,19 +700,14 @@ function customerList_(req, user) {
     const idq = up.indexOf(CUSTOMER_QR_PREFIX) === 0 ? up.slice(CUSTOMER_QR_PREFIX.length) : up;
     const digits = q.replace(/[\s\-().]/g, '');
     if (/^\+?\d{3,15}$/.test(digits)) {
+      if (user.perms.indexOf(PERM.CUSTOMER_MANAGE) < 0) throw new AppError('PERMISSION_DENIED', '需要「客戶管理」權限才能用電話搜尋');
       by = 'phone';
       const d = digits.replace(/^\+/, '');
       test = r => phoneOf_(r).indexOf(d) >= 0 || String(r['客戶ID']).trim().toUpperCase() === idq;
     } else {
       by = 'name';
-      const pat = q.replace(/\s+/g, ' ').toLowerCase();
-      const hasWild = /[%_]/.test(pat);
-      // 跳脫正規式特殊字元，只把 % _ 轉成萬用字元（長度已限制 50，不會有 ReDoS 問題）
-      const re = hasWild ? new RegExp('^' + pat.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*').replace(/_/g, '.') + '$') : null;
-      test = r => {
-        const n = String(r['客戶名稱'] || '').toLowerCase();
-        return (re ? re.test(n) : n.indexOf(pat) >= 0) || String(r['客戶ID']).trim().toUpperCase() === idq;
-      };
+      const like = likeTester_(q); // 線性時間比對，不用正規表示式（防 ReDoS）
+      test = r => like(r['客戶名稱']) || String(r['客戶ID']).trim().toUpperCase() === idq;
     }
   }
   const all = rows_(table_(SH.CUSTOMERS)).filter(r => {
@@ -752,7 +760,7 @@ function customerCreate_(req, user) {
   textCell_(t, row, '電話');
   append_(t, onlyExisting_(t, {
     '客戶ID': id, '客戶名稱': safe_(name), '電話': safe_(phone), 'QR編碼': CUSTOMER_QR_PREFIX + id, 'QR圖片': '',
-    '啟用狀態': active ? '是' : '否', '建立時間': now, '備註': note, '檢查結果': '', '建立人': user.name,
+    '啟用狀態': active ? '是' : '否', '建立時間': now, '備註': note, '檢查結果': '', '建立人': safe_(user.name),
   }));
   AFTER_LOCK_.push(result => {
     const url = saveCustomerQr_(id, name, row);
@@ -783,7 +791,7 @@ function customerUpdate_(req, user) {
     if (a !== (r['啟用狀態'] === '否' ? '否' : '是')) { patch['啟用狀態'] = a; changes.push(a === '是' ? '啟用' : '停用'); }
   }
   if (!changes.length) return Object.assign(customerView_(r, user), { changed: [] });
-  patch['修改人'] = user.name;
+  patch['修改人'] = safe_(user.name);
   patch['修改時間'] = new Date();
   if (patch['電話'] !== undefined) textCell_(t, r._row, '電話');
   update_(t, r._row, onlyExisting_(t, patch));
@@ -1367,6 +1375,9 @@ function approveUser_(req, user) {
   const u = rows_(t).find(r => r['LINE userId'] === req.targetUserId);
   if (!u) throw new AppError('USER_NOT_FOUND', '找不到員工');
   if (u['LINE userId'] === user.userId) throw new AppError('SELF_APPROVAL', '不能審核自己');
+  if (u['審核狀態'] !== '待審核' && user.perms.indexOf(PERM.ROLE_ASSIGN) < 0) {
+    throw new AppError('INVALID_STATE', '這位員工已審核過（' + u['審核狀態'] + '），要變更請由有「指派角色」權限的人處理');
+  }
   const approve = req.approve !== false;
   const patch = { '審核狀態': approve ? '已核准' : '已拒絕', '啟用狀態': approve ? '是' : '否', '審核人': safe_(user.name) };
   if (req.employeeName) patch['員工姓名'] = safe_(str_(req.employeeName, 30));
@@ -1526,7 +1537,7 @@ function writeCells_(t, row, obj) {
   t.headers.forEach((h, j) => {
     if (h && Object.prototype.hasOwnProperty.call(obj, h)) {
       if (start < 0) start = j;
-      buf.push(obj[h] == null ? '' : obj[h]);
+      buf.push(obj[h] == null ? '' : safe_(obj[h])); // 所有寫入都經過防公式注入
     } else {
       flush();
     }
@@ -1576,7 +1587,8 @@ function newId_(prefix) {
 }
 
 function intIn_(v, min, max, label) {
-  const n = Number(v);
+  const ok = (typeof v === 'number') || (typeof v === 'string' && /^\s*-?\d+\s*$/.test(v));
+  const n = ok ? Number(v) : NaN;
   if (!Number.isInteger(n) || n < min || n > max) {
     throw new AppError('INVALID_QUANTITY', label + '必須是 ' + min + '～' + max + ' 的整數');
   }
@@ -1589,7 +1601,7 @@ function str_(v, maxLen) {
 
 /** 防公式注入：使用者輸入的文字若以 = + - @ 開頭，前面加 ' 存成純文字 */
 function safe_(v) {
-  return typeof v === 'string' && /^[=+\-@]/.test(v) ? "'" + v : v;
+  return typeof v === 'string' && /^[=+\-@\t\r]/.test(v) ? "'" + v : v;
 }
 
 function log_(level, action, requestId, userId, code, message, ms) {
