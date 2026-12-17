@@ -361,7 +361,7 @@ function go(mode) {
   if (mode === 'customer') { mode = 'cust'; CUST.tab = 'history'; } // 舊連結（客戶紀錄）導到客戶管理
   S.mode = TITLES[mode] ? mode : 'home';
   const p = new URLSearchParams(location.search);
-  p.set('mode', S.mode); p.delete('liff.state');
+  p.delete('mode'); p.delete('liff.state'); // 網址不記住頁面，重新開啟一律回首頁
   history.replaceState(null, '', location.pathname + '?' + p.toString());
   $('title').textContent = TITLES[S.mode];
   $('homeBtn').style.display = S.mode === 'home' ? 'none' : 'inline-block';
@@ -1061,7 +1061,7 @@ async function boot(refresh, nextMode) {
       '<button class="btn" data-act="reload">重新整理</button></div>');
     return;
   }
-  go(nextMode || (refresh ? S.mode : (S.params.get('mode') || 'home')));
+  go(nextMode || (refresh ? S.mode : 'home')); // 開啟系統一律從首頁開始
   pump();
 }
 
@@ -1081,4 +1081,6 @@ async function init() {
   S.params = p;
   await boot(false);
 }
+// LINE 從背景喚回時若沿用舊頁面（bfcache），也回到首頁
+window.addEventListener('pageshow', e => { if (e.persisted && S.me && S.me.active) { stopCamera(); go('home'); } });
 init();
