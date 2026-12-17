@@ -39,9 +39,12 @@ const SH = {
   LOGS: '系統日誌',
   REQUESTS: '請求紀錄',
   CUSTOMERS: '客戶資料',
+  WAREHOUSES: '庫別',
 };
 
-const PRODUCT_ID_RE = /^[A-Z]{1,4}-\d{2,}$/;      // 例：AE-01、AC-001、A-12
+const PRODUCT_ID_RE = /^[A-Z]{1,4}-\d{2,}$/;      // 新商品的ID格式，例：AE-01、AC-001、A-12
+// 掃描／查詢用：舊資料的商品ID或QR編碼可能不是標準格式（AC-20B、JS-04P、BCU、4K、AI-60+61），只要是英數與 + - _ . 都接受
+const PRODUCT_CODE_RE = /^[A-Z0-9][A-Z0-9+\-_.]{0,39}$/;
 const CUSTOMER_ID_RE = /^[A-Z0-9_-]{1,30}$/;       // 例：C0001
 const CUSTOMER_QR_PREFIX = 'SPA-CUS-';             // 客戶 QR 內容 = SPA-CUS- + 客戶ID
 const QR_FOLDERS = { product: '商品QRCode', customer: '客戶QRCode' };
@@ -52,7 +55,8 @@ const CUSTOMER_LIST_MAX = 50;                      // 客戶列表一次最多�
 
 // 每張表程式會用到的欄位（setup() 會檢查）
 const REQUIRED_HEADERS = {
-  [SH.PRODUCTS]: ['商品ID', 'QR編碼', '商品名稱', '分類', '規格/容量', '庫存單位', '期初庫存', '安全庫存', '啟用狀態', '備註', '建立人', '建立時間', 'QR圖片'],
+  [SH.PRODUCTS]: ['商品ID', 'QR編碼', '商品名稱', '分類', '規格/容量', '庫存單位', '期初庫存', '安全庫存', '啟用狀態', '備註', '建立人', '建立時間', 'QR圖片', '庫別'],
+  [SH.WAREHOUSES]: ['庫別名稱', '啟用狀態', '說明'],
   [SH.CUSTOMERS]: ['客戶ID', '客戶名稱', '電話', 'QR編碼', 'QR圖片', '啟用狀態', '建立時間', '備註', '檢查結果', '建立人', '修改人', '修改時間'],
   [SH.CATEGORIES]: ['分類名稱', '分類代碼', '最後流水號', '啟用狀態'],
   [SH.LEDGER]: ['異動ID', 'RequestID', '異動時間', '異動類型', '商品ID', '商品名稱', '掃描碼', '數量', '庫存變化', '操作人', '操作人UserID', '關聯ID/單號', '狀態', '原因/備註', '客戶編號'],
@@ -96,6 +100,9 @@ const ACTIONS = {
   customerCreate:    { perm: PERM.CUSTOMER_MANAGE, write: true },
   customerUpdate:    { perm: PERM.CUSTOMER_MANAGE, write: true },
   regenerateQr:      { perm: null, write: true }, // 商品需「新增商品」、客戶需「客戶管理」，在函式內檢查
+  productList:       { perm: null },               // 所有已啟用的人都能查商品
+  productDetail:     { perm: null },
+  productUpdate:     { perm: PERM.PRODUCT_CREATE, write: true }, // 只能改商品名稱與庫別
   syncMissingQr:     { perm: null },               // 同上；自己處理鎖（產生圖檔時不佔用鎖）
   lookup:            { perm: null },
   stockQuery:        { perm: null },
@@ -234,6 +241,9 @@ const HANDLERS = {
   customerUpdate: (req, user) => customerUpdate_(req, user),
   regenerateQr: (req, user) => regenerateQr_(req, user),
   syncMissingQr: (req, user) => syncMissingQr_(req, user),
+  productList: (req) => productList_(req),
+  productDetail: (req) => productDetail_(req),
+  productUpdate: (req, user) => productUpdate_(req, user),
   customerLookup: (req, user) => {
     if (user.perms.indexOf(PERM.SALE) < 0 && user.perms.indexOf(PERM.CUSTOMER_VIEW) < 0) throw new AppError('PERMISSION_DENIED', '沒有查詢客戶的權限');
     const c = findCustomer_(customerId_(req.customerId));
@@ -443,7 +453,7 @@ function bootstrap_(req, user) {
     ? rows_(table_(SH.CATEGORIES)).filter(c => c['啟用狀態'] === '是' && /^[A-Z]{1,4}$/i.test(String(c['分類代碼']).trim()))
       .map(c => ({ name: c['分類名稱'], code: String(c['分類代碼']).trim().toUpperCase() }))
     : [];
-  return { me: me, products: products, categories: categories, serverTime: fmt_(now) };
+  return { me: me, products: products, categories: categories, warehouses: warehouses_(), serverTime: fmt_(now) };
 }
 
 /**
@@ -498,6 +508,118 @@ function findCustomer_(id) {
   if (!c) throw new AppError('CUSTOMER_NOT_FOUND', '查無此客戶（' + id + '），請先在「客戶資料」建立');
   if (c['啟用狀態'] === '否') throw new AppError('CUSTOMER_DISABLED', '此客戶已停用（' + id + '）');
   return { id: id, name: String(c['客戶名稱'] || '') };
+}
+
+// ───────────────────────────── 商品管理 ─────────────────────────────
+
+/** 啟用中的庫別（「庫別」分頁），沒有這個分頁時回傳空陣列 */
+function warehouses_() {
+  let t;
+  try { t = table_(SH.WAREHOUSES); } catch (e) { return []; }
+  return rows_(t).filter(w => w['啟用狀態'] !== '否' && String(w['庫別名稱'] || '').trim()).map(w => String(w['庫別名稱']).trim());
+}
+/** 檢查庫別：空白表示未設定；其他值必須是「庫別」分頁中啟用的名稱 */
+function warehouse_(v) {
+  const s = String(v == null ? '' : v).trim();
+  if (!s) return '';
+  if (warehouses_().indexOf(s) < 0) throw new AppError('INVALID_INPUT', '庫別「' + s.slice(0, 20) + '」不存在或已停用，請先在「庫別」分頁設定');
+  return s;
+}
+
+/** 姓名／品名 LIKE：預設「包含」；% 任意多字、_ 一個字。只把 % _ 當萬用字元，其他字元跳脫（長度已限制 50） */
+function likeTester_(q) {
+  const pat = String(q).replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!/[%_]/.test(pat)) return s => String(s || '').toLowerCase().indexOf(pat) >= 0;
+  const re = new RegExp('^' + pat.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*').replace(/_/g, '.') + '$');
+  return s => re.test(String(s || '').toLowerCase());
+}
+
+const PRODUCT_NAME_MAX = 60;
+function productName_(v) {
+  const s = String(v == null ? '' : v).replace(/[\u0000-\u001f\u007f\u200b-\u200f\u2028-\u202e\u2066-\u2069]/g, '').replace(/\s+/g, ' ').trim();
+  if (!s) throw new AppError('INVALID_INPUT', '請輸入商品名稱');
+  if (s.length > PRODUCT_NAME_MAX) throw new AppError('INVALID_INPUT', '商品名稱最多 ' + PRODUCT_NAME_MAX + ' 字');
+  return s;
+}
+
+function stockSums_() {
+  const sums = {};
+  rows_(table_(SH.LEDGER)).forEach(r => { sums[r['商品ID']] = (sums[r['商品ID']] || 0) + (Number(r['庫存變化']) || 0); });
+  return sums;
+}
+
+/**
+ * 商品列表／搜尋：q 比對商品ID、QR編碼（包含）與商品名稱（LIKE）；可依庫別、分類、狀態篩選。
+ * 依試算表順序，最多 300 筆。
+ */
+function productList_(req) {
+  const q = String(req.q == null ? '' : req.q).trim().slice(0, 50);
+  const status = ['all', 'disabled'].indexOf(req.status) >= 0 ? req.status : 'active';
+  const wh = String(req.warehouse || '').trim().slice(0, 40);
+  const cat = String(req.category || '').trim().slice(0, 40);
+  let test = () => true;
+  if (q) {
+    const code = q.toUpperCase().replace(/\s+/g, '').replace(/^SPA-/, '');
+    const like = likeTester_(q);
+    test = p => like(p['商品名稱']) || (code && (String(p['商品ID']).toUpperCase().indexOf(code) >= 0 || String(p['QR編碼']).toUpperCase().replace(/^SPA-/, '').indexOf(code) >= 0));
+  }
+  const sums = stockSums_();
+  const all = rows_(table_(SH.PRODUCTS)).filter(p => {
+    if (!String(p['商品ID']).trim()) return false;
+    const active = p['啟用狀態'] === '是';
+    if (status === 'active' && !active) return false;
+    if (status === 'disabled' && active) return false;
+    if (wh === '(未設定)' ? String(p['庫別'] || '') : wh && String(p['庫別'] || '') !== wh) return false;
+    if (cat && p['分類'] !== cat) return false;
+    return test(p);
+  });
+  const items = all.slice(0, 300).map(p => {
+    const stock = (Number(p['期初庫存']) || 0) + (sums[p['商品ID']] || 0);
+    const safety = Number(p['安全庫存']) || 0;
+    return productView_(p, { stock: stock, safetyStock: safety, active: p['啟用狀態'] === '是', level: stock <= 0 ? '缺貨' : stock <= safety ? '需補貨' : '正常' });
+  });
+  const cats = {};
+  rows_(table_(SH.PRODUCTS)).forEach(p => { if (p['分類']) cats[p['分類']] = 1; });
+  return { total: all.length, truncated: all.length > 300, items: items, warehouses: warehouses_(), categories: Object.keys(cats) };
+}
+
+/** 商品明細：庫存、安全庫存、最近異動（同查庫存）＋庫別、QR 存檔狀態、建立與修改紀錄 */
+function productDetail_(req) {
+  const d = stockQuery_(req);
+  const p = findProduct_(req);
+  return Object.assign(d, {
+    warehouse: String(p['庫別'] || ''),
+    qrFileName: String(p['QR圖檔名稱'] || ''),
+    createdBy: String(p['建立人'] || ''), createdAt: fmt_(p['建立時間']),
+    updatedBy: String(p['修改人'] || ''), updatedAt: fmt_(p['修改時間']),
+    warehouses: warehouses_(),
+  });
+}
+
+/** 修改商品：只開放「商品名稱」與「庫別」。商品ID、QR編碼、分類、庫存等不能從這裡改 */
+function productUpdate_(req, user) {
+  const t = table_(SH.PRODUCTS);
+  const r = findProduct_(req);
+  const id = String(r['商品ID']).trim().toUpperCase();
+  const blocked = ['productId', 'category', 'spec', 'unit', 'safetyStock', 'stock', 'qrCodeNew', 'active'].filter(k => req[k] !== undefined && k !== 'productId');
+  if (blocked.length) throw new AppError('BAD_REQUEST', '商品明細只能修改商品名稱與庫別');
+  const patch = {}, changes = [];
+  let newName = String(r['商品名稱'] || '');
+  if (req.name !== undefined) {
+    const n = productName_(req.name);
+    if (n !== newName) { patch['商品名稱'] = safe_(n); changes.push('商品名稱'); newName = n; }
+  }
+  if (req.warehouse !== undefined) {
+    const w = warehouse_(req.warehouse);
+    if (w !== String(r['庫別'] || '')) { patch['庫別'] = w; changes.push('庫別'); }
+  }
+  if (!changes.length) return Object.assign(productView_(r), { changed: [] });
+  patch['修改人'] = safe_(user.name);
+  patch['修改時間'] = new Date();
+  update_(t, r._row, onlyExisting_(t, patch));
+  const url = String(r['QR圖片'] || '');
+  if (patch['商品名稱'] && url) AFTER_LOCK_.push(() => renameQrAndRecord_('product', id, r._row, url, id + ' ' + newName));
+  return Object.assign(productView_(Object.assign({}, r, patch, { '商品名稱': newName })), { changed: changes });
 }
 
 // ───────────────────────────── 客戶管理 ─────────────────────────────
@@ -666,13 +788,7 @@ function customerUpdate_(req, user) {
   if (patch['電話'] !== undefined) textCell_(t, r._row, '電話');
   update_(t, r._row, onlyExisting_(t, patch));
   const url = String(r['QR圖片'] || '');
-  if (patch['客戶名稱'] && url) AFTER_LOCK_.push(() => {
-    const fileName = renameQrFile_(url, id + ' ' + newName);
-    if (fileName) withLock_(() => {
-      const ct = table_(SH.CUSTOMERS), iName = ct.headers.indexOf('QR圖檔名稱'), iId = ct.headers.indexOf('客戶ID');
-      if (iName >= 0 && String(ct.sh.getRange(r._row, iId + 1).getValue()).trim().toUpperCase() === id) ct.sh.getRange(r._row, iName + 1).setValue(fileName);
-    });
-  });
+  if (patch['客戶名稱'] && url) AFTER_LOCK_.push(() => renameQrAndRecord_('customer', id, r._row, url, id + ' ' + newName));
   if (!url) AFTER_LOCK_.push(result => { if (saveCustomerQr_(id, newName, r._row) && result) result.qrSaved = true; });
   const after = Object.assign({}, r, patch, { '客戶名稱': newName });
   return Object.assign(customerView_(after, user), { changed: changes });
@@ -820,6 +936,17 @@ function renameQrFile_(url, name) {
   return fileName;
 }
 
+/** 改名後：雲端硬碟的 QR 檔一起改名，並更新「QR圖檔名稱」（用 ID 確認列沒有移動） */
+function renameQrAndRecord_(kind, id, row, url, label) {
+  const fileName = renameQrFile_(url, label);
+  if (!fileName) return;
+  withLock_(() => {
+    const t = table_(kind === 'product' ? SH.PRODUCTS : SH.CUSTOMERS);
+    const iName = t.headers.indexOf('QR圖檔名稱'), iId = t.headers.indexOf(kind === 'product' ? '商品ID' : '客戶ID');
+    if (iName >= 0 && String(t.sh.getRange(row, iId + 1).getValue()).trim().toUpperCase() === id) t.sh.getRange(row, iName + 1).setValue(fileName);
+  });
+}
+
 /**
  * 依「QR圖片」的連結，到雲端硬碟讀出實際檔名，填到「QR圖檔名稱」欄（商品與客戶）。
  * 找不到的檔案標示「（檔案不存在）」，可再用「檢查遺失的 QR 圖檔並補回」重新產生。
@@ -885,8 +1012,11 @@ function findProduct_(req) {
   if (!raw) throw new AppError('BAD_REQUEST', '請掃描 QR Code 或輸入商品ID');
   if (raw.indexOf('SPA-') === 0) raw = raw.slice(4);
   if (raw.indexOf('CUS-') === 0) throw new AppError('WRONG_QR_TYPE', '這是客戶的 QR Code，不是商品');
-  if (!PRODUCT_ID_RE.test(raw)) throw new AppError('INVALID_PRODUCT_ID', '商品ID格式不正確，例如 AE-01');
-  const p = rows_(table_(SH.PRODUCTS)).find(r => String(r['商品ID']).toUpperCase() === raw);
+  if (!PRODUCT_CODE_RE.test(raw)) throw new AppError('INVALID_PRODUCT_ID', '商品ID格式不正確，例如 AE-01');
+  // 先比對商品ID，再比對 QR編碼（舊資料的商品ID可能是中文，例如 QR編碼 SPA-A-68）
+  const list = rows_(table_(SH.PRODUCTS));
+  const p = list.find(r => String(r['商品ID']).trim().toUpperCase() === raw) ||
+    list.find(r => String(r['QR編碼']).trim().toUpperCase() === 'SPA-' + raw);
   if (!p) throw new AppError('PRODUCT_NOT_FOUND', '找不到商品：' + raw);
   return p;
 }
@@ -894,9 +1024,10 @@ function findProduct_(req) {
 function productByQr_(qr) {
   const code = String(qr || '').trim().toUpperCase();
   if (code.indexOf(CUSTOMER_QR_PREFIX) === 0) throw new AppError('WRONG_QR_TYPE', '這是客戶的 QR Code，不是商品');
-  if (code.indexOf('SPA-') !== 0 || !PRODUCT_ID_RE.test(code.slice(4))) throw new AppError('INVALID_QR', '不是本系統的商品 QR Code');
+  if (code.indexOf('SPA-') !== 0 || !PRODUCT_CODE_RE.test(code.slice(4))) throw new AppError('INVALID_QR', '不是本系統的商品 QR Code');
   // QR編碼欄可能還沒補（人工新增的商品），所以也用「SPA-商品ID」比對
-  const p = rows_(table_(SH.PRODUCTS)).find(r => String(r['QR編碼']).toUpperCase() === code || 'SPA-' + String(r['商品ID']).trim().toUpperCase() === code);
+  const list = rows_(table_(SH.PRODUCTS));
+  const p = list.find(r => String(r['QR編碼']).trim().toUpperCase() === code) || list.find(r => 'SPA-' + String(r['商品ID']).trim().toUpperCase() === code);
   if (!p) throw new AppError('PRODUCT_NOT_FOUND', '找不到商品：' + code);
   if (p['啟用狀態'] !== '是') throw new AppError('PRODUCT_DISABLED', '商品已停用：' + p['商品名稱']);
   return p;
@@ -912,6 +1043,7 @@ function productView_(p, extra) {
   return Object.assign({
     productId: p['商品ID'], qrCode: p['QR編碼'], name: p['商品名稱'], category: p['分類'],
     spec: p['規格/容量'], unit: p['庫存單位'], location: p['儲位'], qrSaved: !!p['QR圖片'],
+    warehouse: String(p['庫別'] || ''),
   }, extra || {});
 }
 
@@ -980,6 +1112,7 @@ function createProduct_(req, user) {
   const unit = str_(req.unit, 10);
   if (!unit) throw new AppError('BAD_REQUEST', '請填寫庫存單位');
   const safety = intIn_(req.safetyStock == null ? 0 : req.safetyStock, 0, COUNT_MAX, '安全庫存');
+  const warehouse = warehouse_(req.warehouse);
 
   const ct = table_(SH.CATEGORIES);
   const cat = rows_(ct).find(c => c['分類名稱'] === req.category && c['啟用狀態'] === '是');
@@ -1008,7 +1141,7 @@ function createProduct_(req, user) {
     '規格/容量': safe_(str_(req.spec, 30)), '庫存單位': safe_(unit),
     '期初庫存': 0, '安全庫存': safety, '供應商': safe_(str_(req.supplier, 40)),
     '儲位': safe_(str_(req.location, 30)), '啟用狀態': '是', '備註': safe_(str_(req.note, 200)),
-    '建立人': safe_(user.name), '建立時間': new Date(),
+    '建立人': safe_(user.name), '建立時間': new Date(), '庫別': warehouse,
   }));
   update_(ct, cat._row, { '最後流水號': seq }); // 商品寫入成功後才推進流水號
   // 釋放鎖之後立刻把 QR 存到雲端硬碟「商品QRCode」資料夾；失敗就留給排程補
@@ -1277,7 +1410,7 @@ function saveRequest_(requestId, action, userId, result) {
 const tableCache_ = {};
 
 // 每次請求一開始批次讀取的工作表（請求紀錄、系統日誌不在內）
-const PRELOAD = [SH.PRODUCTS, SH.CATEGORIES, SH.LEDGER, SH.BATCHES, SH.SESSIONS, SH.COUNTS, SH.USERS, SH.ROLES, SH.CUSTOMERS];
+const PRELOAD = [SH.PRODUCTS, SH.CATEGORIES, SH.LEDGER, SH.BATCHES, SH.SESSIONS, SH.COUNTS, SH.USERS, SH.ROLES, SH.CUSTOMERS, SH.WAREHOUSES];
 
 /**
  * 用 Sheets 進階服務一次讀取多張表（一個 API 呼叫），比逐張讀快很多。

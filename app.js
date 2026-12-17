@@ -102,9 +102,14 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 // ─────────────── 商品快取 ───────────────
 function setProducts(list) {
   S.products = list; S.byId = {};
-  list.forEach(p => (S.byId[p.productId.toUpperCase()] = p));
+  // 同時用商品ID與 QR編碼查得到（舊資料的商品ID可能是中文，例如 QR編碼 SPA-A-68）
+  list.forEach(p => {
+    S.byId[String(p.productId).toUpperCase()] = p;
+    const k = String(p.qrCode || '').toUpperCase().replace(/^SPA-/, '');
+    if (k && !S.byId[k]) S.byId[k] = p;
+  });
 }
-const PRODUCT_ID_RE = /^[A-Z]{1,4}-\d{2,}$/;   // AE-01、AC-001、A-12
+const PRODUCT_CODE_RE = /^[A-Z0-9][A-Z0-9+\-_.]{0,39}$/;   // AE-01、AC-20B、BCU、4K、AI-60+61
 const CUSTOMER_ID_RE = /^[A-Z0-9_-]{1,30}$/;
 const CUSTOMER_QR_PREFIX = 'SPA-CUS-';
 const isCustomerQr = raw => String(raw || '').trim().toUpperCase().indexOf(CUSTOMER_QR_PREFIX) === 0;
@@ -113,9 +118,13 @@ function normalize(raw) {
   let s = String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
   if (s.indexOf(CUSTOMER_QR_PREFIX) === 0) return null;
   if (s.indexOf('SPA-') === 0) s = s.slice(4);
-  return PRODUCT_ID_RE.test(s) ? s : null;
+  if (!PRODUCT_CODE_RE.test(s)) return null;
+  const p = S.byId[s];
+  return p ? String(p.productId).toUpperCase() : s; // 統一換成商品ID
 }
-const localProduct = id => S.byId[id] || null;
+const localProduct = id => S.byId[String(id || '').toUpperCase()] || null;
+/** 送到後端用的 QR 內容：以商品的 QR編碼為準 */
+const qrFor = id => { const p = localProduct(id); return (p && p.qrCode) || 'SPA-' + id; };
 /** 客戶編號：英數字與 - _，最多 30 字，統一大寫；不合格回傳 null */
 /**
  * 客戶：接受手動輸入的客戶ID（C0001）或客戶 QR 內容（SPA-CUS-C0001）。
@@ -259,7 +268,7 @@ async function pump() {
       const q = S.queue.find(x => x.status === 'pending' && (!x.nextAt || x.nextAt <= Date.now()));
       if (!q) break;
       q.status = 'sending'; q.tries++; renderQueueAreas();
-      const r = await api(q.kind, { qrCode: 'SPA-' + q.productId, quantity: q.quantity, note: q.note || '', customerId: q.customerId || '' }, { requestId: q.requestId, retries: 1 });
+      const r = await api(q.kind, { qrCode: q.qrCode || qrFor(q.productId), quantity: q.quantity, note: q.note || '', customerId: q.customerId || '' }, { requestId: q.requestId, retries: 1 });
       if (r.ok) {
         q.status = 'ok'; q.result = r.data;
         if (r.data && r.data.stockAfter != null) patchLocal(q.productId, { stock: r.data.stockAfter });
@@ -336,14 +345,19 @@ document.addEventListener('click', e => {
   else if (a === 'pdl') { const d = S.curProduct; if (d) downloadLabel(d.qrCode || 'SPA-' + d.productId, d.productId, d.name, d.spec); }
   else if (a === 'regen') regenQr(arg);
   else if (a === 'bulkqr') bulkQr(arg);
+  else if (a === 'ptab') { PROD.tab = arg; viewProd(); }
+  else if (a === 'pdetail') { if (PROD.tab !== 'list' || !$('ppane')) { PROD.tab = 'list'; viewProd(); } prodDetail(arg); }
+  else if (a === 'pedit') prodEdit();
   else if (a === 'qty') { const [i, d] = arg.split(':').map(Number); cartQty(i, d); }
 });
 document.addEventListener('change', e => { const el = e.target.closest('[data-cart]'); if (el) cartSet(Number(el.dataset.cart), el.value); });
 
 // ─────────────── 路由 ───────────────
-const TITLES = { home: '芙洛雅 進銷存', sale: '銷貨', purchase: '進貨', stocktake: '盤點', stock: '查庫存', new: '新增商品', cust: '客戶管理' };
+const TITLES = { home: '芙洛雅 進銷存', sale: '銷貨', purchase: '進貨', stocktake: '盤點', stock: '查庫存', prod: '商品管理', cust: '客戶管理' };
 function go(mode) {
   if (mode === 'cust' && S.mode !== 'cust') CUST.tab = 'list';
+  if (mode === 'prod' && S.mode !== 'prod') PROD.tab = 'list';
+  if (mode === 'new') { mode = 'prod'; PROD.tab = 'new'; } // 新增商品併入商品管理
   if (mode === 'customer') { mode = 'cust'; CUST.tab = 'history'; } // 舊連結（客戶紀錄）導到客戶管理
   S.mode = TITLES[mode] ? mode : 'home';
   const p = new URLSearchParams(location.search);
@@ -352,7 +366,7 @@ function go(mode) {
   $('title').textContent = TITLES[S.mode];
   $('homeBtn').style.display = S.mode === 'home' ? 'none' : 'inline-block';
   window.scrollTo(0, 0);
-  ({ home: viewHome, sale: viewSale, purchase: viewPurchase, stocktake: viewStocktake, stock: viewStock, new: viewNew, cust: () => viewCust() })[S.mode]();
+  ({ home: viewHome, sale: viewSale, purchase: viewPurchase, stocktake: viewStocktake, stock: viewStock, prod: () => viewProd(), cust: () => viewCust() })[S.mode]();
   renderQbar();
 }
 $('homeBtn').onclick = () => go('home');
@@ -362,7 +376,7 @@ const V = html => ($('view').innerHTML = html);
 function viewHome() {
   const items = [
     ['sale', '🛒', '銷貨', can('銷貨')], ['purchase', '📦', '進貨', can('進貨')], ['stocktake', '📋', '盤點', can('盤點')],
-    ['stock', '🔍', '查庫存', true], ['cust', '👥', '客戶管理', canCustList()], ['new', '➕', '新增商品', can('新增商品')],
+    ['stock', '🔍', '查庫存', true], ['cust', '👥', '客戶管理', canCustList()], ['prod', '🏷️', '商品管理', true],
   ].filter(x => x[3]);
   const batch = S.me.activeBatch;
   V('<div class="menu">' + items.map(x => '<button data-act="go" data-arg="' + x[0] + '"><span>' + x[1] + '</span>' + x[2] + '</button>').join('') + '</div>' +
@@ -462,7 +476,7 @@ function submitCart() {
   if (needCustomer()) return;
   const noteEl = $('saleNote');
   const note = noteEl ? noteEl.value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 100) : '';
-  S.cart.forEach(l => enqueue({ kind: 'sale', customerId: S.customer, customerName: S.customerName, productId: l.productId, name: l.name, quantity: l.quantity, note }));
+  S.cart.forEach(l => enqueue({ kind: 'sale', customerId: S.customer, customerName: S.customerName, productId: l.productId, qrCode: qrFor(l.productId), name: l.name, quantity: l.quantity, note }));
   if (noteEl) noteEl.value = '';
   toast('客戶 ' + S.customer + ' ' + S.customerName + '：已送出 ' + S.cart.length + ' 項，背景處理中', 'ok');
   S.cart = []; S.customer = ''; S.customerName = ''; // 一位客戶結帳完就清空，避免下一位記錯人
@@ -492,7 +506,7 @@ function purchaseForm(p) {
     const qty = parseInt($('qty').value, 10);
     if (!qty || qty < 1 || qty > 9999) return toast('數量必須是 1～9999', 'err');
     $('okBtn').disabled = true; $('res').innerHTML = '<div class="spinner"></div>';
-    const r = await api('purchase', { qrCode: 'SPA-' + p.productId, quantity: qty, note: $('note').value }, { requestId });
+    const r = await api('purchase', { qrCode: p.qrCode || qrFor(p.productId), quantity: qty, note: $('note').value }, { requestId });
     if (r.ok) {
       patchLocal(p.productId, { stock: r.data.stockAfter }); feedback(true);
       $('pane').innerHTML = '<div class="alert ok">✓ 進貨成功：' + h(p.name) + ' +' + qty + ' ' + h(p.unit) + '<br>庫存 ' + h(r.data.stockBefore) + ' → ' + h(r.data.stockAfter) +
@@ -526,7 +540,7 @@ function viewStocktake() {
     const id = resolveScan(raw); if (!id) return;
     const p = localProduct(id) || { productId: id, name: id, unit: '' };
     $('pane').innerHTML = '<div class="card center"><div class="spinner"></div><div class="muted">確認 ' + h(p.name) + ' 是否有人盤點中…</div></div>';
-    const r = await api('stocktakeStart', { qrCode: 'SPA-' + id }, { requestId: uid() });
+    const r = await api('stocktakeStart', { qrCode: qrFor(id) }, { requestId: uid() });
     if (!r.ok) { feedback(false); return stocktakeBlocked(r, p); }
     feedback(true); flash('ok', '✓ 已刷', r.data.name); stocktakeForm(r.data);
   };
@@ -586,7 +600,7 @@ function viewStock() {
     const id = resolveScan(raw); if (!id) return;
     const p = localProduct(id);
     $('pane').innerHTML = p ? stockCard(p, true) : '<div class="card center"><div class="spinner"></div></div>';
-    const r = await api('stockQuery', { productId: id });
+    const r = await api('stockQuery', { qrCode: qrFor(id) });
     if (!r.ok) { feedback(false); $('pane').innerHTML = '<div class="alert err">' + h(errText(r)) + '</div>'; return; }
     feedback(true);
     if (p) patchLocal(id, { stock: r.data.stock, level: r.data.level });
@@ -623,7 +637,7 @@ function productQrBox() {
   $('pqrBox').innerHTML = '<h3>QR Code 標籤</h3><div class="center"><div id="print-area"><div class="label-box"><img src="' + qrDataUrl(code) + '" alt="商品 QR Code">' +
     '<div class="n">' + h(d.name) + '</div><div class="c">' + h(d.productId) + (d.spec ? ' · ' + h(d.spec) : '') + '</div></div></div>' +
     '<div class="muted" style="margin-top:8px">QR 內容固定為 ' + h(code) + '，重印的標籤和舊標籤都能掃</div></div>' +
-    qrSavedLine(d.qrSaved) +
+    qrSavedLine(d.qrSaved, can('新增商品')) +
     '<button class="btn" data-act="pdl">⬇️ 下載標籤圖片</button><button class="btn secondary" data-act="print">列印</button>' +
     (can('新增商品') ? regenBtn('product', d.qrSaved) : '');
 }
@@ -651,8 +665,8 @@ async function bulkQr(kind) {
       (left ? '<br><span style="font-weight:400">還有 ' + left + ' 張，請再按一次</span>' : '') + '</div>';
   } finally { btn.disabled = false; btn.textContent = '💾 存檔缺少的 QR Code'; }
 }
-const qrSavedLine = saved => '<div class="kv" style="margin-top:8px;text-align:left"><div class="k">雲端硬碟</div><div class="v" id="qrStatus">' +
-  (saved ? '✓ 已存檔' : '<span style="color:var(--warn)">尚未存檔（系統會自動補上，也可以按下方「存到雲端硬碟」）</span>') + '</div></div>';
+const qrSavedLine = (saved, canSave) => '<div class="kv" style="margin-top:8px;text-align:left"><div class="k">雲端硬碟</div><div class="v" id="qrStatus">' +
+  (saved ? '✓ 已存檔' : '<span style="color:var(--warn)">尚未存檔（系統會自動補上' + (canSave ? '，也可以按下方「存到雲端硬碟」' : '') + '）</span>') + '</div></div>';
 /** 重新產生 QR 圖檔：存一份新的 PNG 到雲端硬碟，舊檔移到垃圾桶；QR 內容不變 */
 async function regenQr(kind) {
   const d = kind === 'product' ? S.curProduct : CUST.current; if (!d) return;
@@ -746,7 +760,7 @@ function custQrCard(c) {
   return '<div class="card center"><div id="print-area"><div class="label-box"><img src="' + qrDataUrl(c.qrCode || CUSTOMER_QR_PREFIX + c.customerId) + '" alt="客戶 QR Code">' +
     '<div class="n">' + h(c.name) + '</div><div class="c">' + h(c.customerId) + '</div></div></div>' +
     '<div class="muted" style="margin-top:8px">也可以長按圖片儲存</div>' +
-    qrSavedLine(c.qrSaved) +
+    qrSavedLine(c.qrSaved, can('客戶管理')) +
     '<button class="btn" data-act="cdl">⬇️ 下載 QR Code</button><button class="btn secondary" data-act="print">列印</button>' +
     (can('客戶管理') ? regenBtn('customer', c.qrSaved) : '') + '</div>';
 }
@@ -855,27 +869,140 @@ function custHistory(prefill) {
   if (prefill) q(prefill);
 }
 
+// ─────────────── 商品管理（列表搜尋、明細、修改名稱與庫別、新增商品） ───────────────
+const PROD = { tab: 'list', q: '', warehouse: '', category: '', status: 'active', current: null, categories: [] };
+const ppane = html => { const el = $('ppane'); if (el) el.innerHTML = html; else V(html); };
+const levelBadge = l => '<span class="badge ' + (l === '缺貨' ? 'b-err' : l === '需補貨' ? 'b-warn' : 'b-ok') + '">' + h(l || '') + '</span>';
+
+function viewProd(tab) {
+  if (tab) PROD.tab = tab;
+  if (PROD.tab === 'new' && !can('新增商品')) PROD.tab = 'list';
+  const tabs = [['list', '商品列表'], can('新增商品') ? ['new', '新增商品'] : null].filter(Boolean);
+  V((tabs.length > 1 ? '<div class="tabs">' + tabs.map(t => '<button data-act="ptab" data-arg="' + t[0] + '"' + (PROD.tab === t[0] ? ' class="on"' : '') + '>' + t[1] + '</button>').join('') + '</div>' : '') +
+    '<div id="ppane"></div>');
+  if (PROD.tab === 'new') viewNew(); else prodList();
+}
+
+function prodList() {
+  const opt = (v, label, cur) => '<option value="' + h(v) + '"' + (cur === v ? ' selected' : '') + '>' + h(label) + '</option>';
+  ppane('<div class="card"><div class="row"><input id="pq" class="grow" maxlength="50" placeholder="商品ID或名稱，例如 AE-01、精油、%玫瑰%" value="' + h(PROD.q) + '" enterkeyhint="search">' +
+    '<button class="btn small" id="pgo">搜尋</button></div>' +
+    '<div class="row" style="margin-top:10px"><select id="pwh" class="grow">' + opt('', '全部庫別', PROD.warehouse) +
+    (S.warehouses || []).map(w => opt(w, w, PROD.warehouse)).join('') + opt('(未設定)', '未設定庫別', PROD.warehouse) + '</select>' +
+    '<select id="pcat" class="grow">' + opt('', '全部分類', PROD.category) + PROD.categories.map(c => opt(c, c, PROD.category)).join('') + '</select></div>' +
+    '<div class="row" style="margin-top:10px"><select id="pst" class="grow">' + opt('active', '只看啟用', PROD.status) + opt('all', '全部商品', PROD.status) + opt('disabled', '只看停用', PROD.status) + '</select>' +
+    '<button class="btn small secondary" id="pscan">📷 掃 QR</button></div></div><div id="pres"></div>');
+  const run = async () => {
+    PROD.q = $('pq').value.trim(); PROD.warehouse = $('pwh').value; PROD.category = $('pcat').value; PROD.status = $('pst').value;
+    $('pres').innerHTML = '<div class="card center"><div class="spinner"></div></div>';
+    const r = await api('productList', { q: PROD.q, warehouse: PROD.warehouse, category: PROD.category, status: PROD.status });
+    if (!r.ok) { $('pres').innerHTML = '<div class="alert err">' + h(errText(r)) + '</div>'; return; }
+    const d = r.data;
+    S.warehouses = d.warehouses || S.warehouses;
+    if (!PROD.categories.length && d.categories) {
+      PROD.categories = d.categories;
+      $('pcat').innerHTML = opt('', '全部分類', PROD.category) + PROD.categories.map(c => opt(c, c, PROD.category)).join('');
+    }
+    if (!d.items.length) { $('pres').innerHTML = '<div class="card center muted">找不到符合的商品</div>'; return; }
+    $('pres').innerHTML = '<div class="card"><div class="muted" style="margin-bottom:4px">共 ' + d.total + ' 項' + (d.truncated ? '（只顯示前 300 項）' : '') + '</div>' +
+      d.items.map(p => '<button class="cust-item' + (p.active ? '' : ' off') + '" data-act="pdetail" data-arg="' + h(p.qrCode || 'SPA-' + p.productId) + '">' +
+        '<div class="grow" style="flex:1;min-width:0"><b>' + h(p.name) + '</b>' + (p.active ? '' : ' <span class="badge b-err">停用</span>') +
+        '<div class="muted">' + h(p.productId) + (p.spec ? ' · ' + h(p.spec) : '') + ' · ' + (p.warehouse ? '📍' + h(p.warehouse) : '未設定庫別') + '</div></div>' +
+        '<div style="text-align:right;flex:none"><b style="font-size:20px">' + h(p.stock) + '</b> <span class="muted">' + h(p.unit || '') + '</span><div>' + levelBadge(p.level) + '</div></div>' +
+        '<span class="chev">›</span></button>').join('') + '</div>';
+  };
+  $('pgo').onclick = run;
+  $('pq').onkeydown = e => { if (e.key === 'Enter') run(); };
+  $('pwh').onchange = run; $('pcat').onchange = run; $('pst').onchange = run;
+  $('pscan').onclick = async () => {
+    const v = await scanOnce('掃描商品 QR Code', '或輸入商品ID，例如 AE-01'); if (!v) return;
+    const id = resolveScan(v); if (!id) return;
+    feedback(true); prodDetail(qrFor(id));
+  };
+  run();
+}
+
+async function prodDetail(code) {
+  ppane('<div class="card center"><div class="spinner"></div></div>');
+  const r = await api('productDetail', { qrCode: code });
+  if (!r.ok) { ppane('<div class="alert err">' + h(errText(r)) + '</div><button class="btn secondary" data-act="ptab" data-arg="list">回商品列表</button>'); return; }
+  const d = PROD.current = S.curProduct = r.data;
+  if (d.warehouses) S.warehouses = d.warehouses;
+  const kv = (k, v) => '<div class="kv"><div class="k">' + k + '</div><div class="v">' + v + '</div></div>';
+  ppane('<div class="card"><div class="row"><div class="grow"><div style="font-size:22px;font-weight:800">' + h(d.name) + '</div>' +
+    '<div class="muted">' + h(d.productId) + '</div></div>' + (d.active === false ? '<span class="badge b-err">已停用</span>' : levelBadge(d.level)) + '</div>' +
+    '<div style="margin-top:10px">' +
+    kv('數量', '<b style="font-size:26px">' + h(d.stock) + '</b> ' + h(d.unit || '') + ' <span class="muted">（安全庫存 ' + h(d.safetyStock) + '）</span>') +
+    kv('庫別', d.warehouse ? '📍 ' + h(d.warehouse) : '<span style="color:var(--warn)">未設定</span>') +
+    kv('分類', h(d.category || '—')) + kv('規格', h(d.spec || '—')) + kv('QR編碼', '<span style="font-family:monospace">' + h(d.qrCode) + '</span>') +
+    (d.stocktakeLock ? kv('盤點', '🔒 ' + h(d.stocktakeLock.by) + ' 盤點中') : '') +
+    (d.updatedAt ? kv('最後修改', h(d.updatedAt) + ' ' + h(d.updatedBy)) : '') + '</div></div>' +
+    '<div class="card center"><h3 style="text-align:left">QR Code</h3><div id="print-area"><div class="label-box"><img src="' + qrDataUrl(d.qrCode || 'SPA-' + d.productId) + '" alt="商品 QR Code">' +
+    '<div class="n">' + h(d.name) + '</div><div class="c">' + h(d.productId) + (d.spec ? ' · ' + h(d.spec) : '') + '</div></div></div>' +
+    qrSavedLine(d.qrSaved, can('新增商品')) + (d.qrFileName ? '<div class="kv" style="text-align:left"><div class="k">圖檔名稱</div><div class="v">' + h(d.qrFileName) + '</div></div>' : '') +
+    '<button class="btn" data-act="pdl">⬇️ 下載標籤圖片</button><button class="btn secondary" data-act="print">列印</button>' +
+    (can('新增商品') ? regenBtn('product', d.qrSaved) : '') + '</div>' +
+    '<div class="card">' + (can('新增商品') ? '<button class="btn" data-act="pedit" style="margin-top:0">✏️ 修改商品名稱／庫別</button>' : '') +
+    '<button class="btn secondary" data-act="ptab" data-arg="list"' + (can('新增商品') ? '' : ' style="margin-top:0"') + '>回商品列表</button></div>');
+}
+
+/** 修改：只開放商品名稱與庫別，其他欄位唯讀 */
+function prodEdit() {
+  const d = PROD.current; if (!d || !can('新增商品')) return;
+  const requestId = uid();
+  const whs = (S.warehouses || []).slice();
+  if (d.warehouse && whs.indexOf(d.warehouse) < 0) whs.unshift(d.warehouse);
+  ppane('<div class="card"><div class="muted">商品ID</div><div style="font-size:20px;font-weight:800">' + h(d.productId) + '</div>' +
+    '<div class="muted">只能修改商品名稱與庫別；分類、規格、數量等請用進貨／盤點或在 Google Sheet 調整</div>' +
+    '<label class="f" for="pn">商品名稱 <b style="color:var(--err)">*</b></label><input id="pn" maxlength="60" autocomplete="off" value="' + h(d.name) + '">' +
+    '<label class="f" for="pw">庫別</label><select id="pw"><option value="">（未設定）</option>' +
+    whs.map(w => '<option value="' + h(w) + '"' + (w === d.warehouse ? ' selected' : '') + '>' + h(w) + '</option>').join('') + '</select>' +
+    (whs.length ? '' : '<div class="muted" style="margin-top:6px">還沒有庫別，請先在 Google Sheet「庫別」分頁新增</div>') +
+    '<div style="margin-top:12px">' + [['分類', d.category], ['規格', d.spec], ['數量', d.stock + ' ' + (d.unit || '')], ['QR編碼', d.qrCode]]
+      .map(x => '<div class="kv"><div class="k">' + x[0] + '</div><div class="v muted">' + h(x[1] || '—') + '</div></div>').join('') + '</div>' +
+    '<div id="perr"></div><button class="btn" id="psave">儲存修改</button>' +
+    '<button class="btn secondary" data-act="pdetail" data-arg="' + h(d.qrCode) + '">取消</button></div>');
+  $('psave').onclick = async () => {
+    const name = $('pn').value.replace(/\s+/g, ' ').trim(), warehouse = $('pw').value;
+    $('perr').innerHTML = '';
+    if (!name) { feedback(false); $('perr').innerHTML = '<div class="alert err" style="margin-top:12px">請輸入商品名稱</div>'; return; }
+    const body = { qrCode: d.qrCode };
+    if (name !== d.name) body.name = name;
+    if (warehouse !== (d.warehouse || '')) body.warehouse = warehouse;
+    if (Object.keys(body).length === 1) return toast('沒有變更', 'info');
+    $('psave').disabled = true; $('psave').textContent = '儲存中…';
+    const r = await api('productUpdate', body, { requestId });
+    $('psave').disabled = false; $('psave').textContent = '儲存修改';
+    if (!r.ok) { feedback(false); $('perr').innerHTML = '<div class="alert err" style="margin-top:12px">' + h(errText(r)) + '</div>'; return; }
+    feedback(true);
+    patchLocal(String(d.productId).toUpperCase(), { name: r.data.name, warehouse: r.data.warehouse });
+    toast(r.data.changed.length ? '✓ 已更新：' + r.data.changed.join('、') : '沒有變更', 'ok');
+    prodDetail(d.qrCode);
+  };
+}
+
 // ─────────────── 新增商品 ───────────────
 function viewNew() {
-  if (!can('新增商品')) return V('<div class="alert err">沒有「新增商品」權限</div>');
+  if (!can('新增商品')) return ppane('<div class="alert err">沒有「新增商品」權限</div>');
   const requestId = uid();
-  V('<div class="card"><label class="f">分類 *</label><select id="cat">' + S.categories.map(c => '<option>' + h(c.name) + '</option>').join('') + '</select>' +
+  ppane('<div class="card"><label class="f">分類 *</label><select id="cat">' + S.categories.map(c => '<option>' + h(c.name) + '</option>').join('') + '</select>' +
     '<label class="f">商品名稱 *</label><input id="name" maxlength="60">' +
     '<div class="row"><div class="grow"><label class="f">規格/容量</label><input id="spec" maxlength="30" placeholder="例如 10ml"></div>' +
     '<div class="grow"><label class="f">庫存單位 *</label><input id="unit" maxlength="10" placeholder="瓶、包、個"></div></div>' +
+    '<label class="f">庫別</label><select id="wh"><option value="">（未設定）</option>' + (S.warehouses || []).map(w => '<option>' + h(w) + '</option>').join('') + '</select>' +
     '<label class="f">安全庫存</label><input id="safety" type="number" inputmode="numeric" min="0" value="0">' +
     '<label class="f">備註</label><input id="note" maxlength="200">' +
     '<button class="btn" id="okBtn">建立商品並產生 QR Code</button><div id="res"></div></div>' +
     bulkQrCard('product'));
   $('okBtn').onclick = async () => {
     const body = { category: $('cat').value, name: $('name').value.trim(), spec: $('spec').value, unit: $('unit').value.trim(),
-      safetyStock: parseInt($('safety').value || '0', 10), note: $('note').value };
+      safetyStock: parseInt($('safety').value || '0', 10), note: $('note').value, warehouse: $('wh').value };
     if (!body.name || !body.unit) return toast('請填寫商品名稱與庫存單位', 'err');
     $('okBtn').disabled = true; $('res').innerHTML = '<div class="spinner"></div>';
     const r = await api('createProduct', body, { requestId });
     if (!r.ok) { $('okBtn').disabled = false; $('res').innerHTML = '<div class="alert err" style="margin-top:10px">' + h(errText(r)) + '</div>'; return; }
     feedback(true);
-    S.products.push({ productId: r.data.productId, qrCode: r.data.qrCode, name: body.name, unit: body.unit, spec: body.spec, stock: 0, safetyStock: body.safetyStock, level: '缺貨' });
+    S.products.push({ productId: r.data.productId, qrCode: r.data.qrCode, name: body.name, unit: body.unit, spec: body.spec, stock: 0, safetyStock: body.safetyStock, level: '缺貨', warehouse: body.warehouse });
     setProducts(S.products);
     showLabel(r.data.productId, r.data.qrCode, body.name, body.spec, r.data.qrSaved);
   };
@@ -886,13 +1013,13 @@ function qrDataUrl(text, cell) {
 }
 function showLabel(id, code, name, spec, saved) {
   const url = qrDataUrl(code);
-  V('<div class="alert ok">✓ 已建立商品 ' + h(id) + '<br><span style="font-weight:400">新商品庫存為 0，請用「進貨」登記數量<br>' +
+  ppane('<div class="alert ok">✓ 已建立商品 ' + h(id) + '<br><span style="font-weight:400">新商品庫存為 0，請用「進貨」登記數量<br>' +
     (saved ? 'QR Code 已存到雲端硬碟「商品QRCode」資料夾' : 'QR Code 稍後會自動存到雲端硬碟') + '</span></div>' +
     '<div class="card center"><div id="print-area"><div class="label-box"><img id="qrImg" src="' + url + '" alt="QR"><div class="n">' + h(name) + '</div>' +
     '<div class="c">' + h(id) + (spec ? ' · ' + h(spec) : '') + '</div></div></div>' +
     '<div class="muted" style="margin-top:8px">也可以長按圖片儲存</div>' +
     '<button class="btn" id="dlBtn">下載標籤圖片</button><button class="btn secondary" data-act="print">列印</button>' +
-    '<button class="btn secondary" id="inBtn">接著進貨</button><button class="btn secondary" data-act="go" data-arg="new">再新增一項</button></div>');
+    '<button class="btn secondary" id="inBtn">接著進貨</button><button class="btn secondary" data-act="pdetail" data-arg="' + h(code) + '">查看商品明細</button><button class="btn secondary" data-act="ptab" data-arg="new">再新增一項</button></div>');
   $('dlBtn').onclick = () => downloadLabel(code, id, name, spec);
   $('inBtn').onclick = () => { go('purchase'); viewPurchase(id); };
 }
@@ -924,7 +1051,7 @@ function wrapText(g, text, x, y, maxW, lh) {
 async function boot(refresh, nextMode) {
   const r = await api('bootstrap');
   if (!r.ok) { V('<div class="alert err">' + h(errText(r)) + '</div><button class="btn" data-act="reload">重試</button>'); return; }
-  S.me = r.data.me; S.categories = r.data.categories || [];
+  S.me = r.data.me; S.categories = r.data.categories || []; S.warehouses = r.data.warehouses || [];
   loadQueue(); renderQbar();
   setProducts(r.data.products || []);
   $('who').innerHTML = h(S.me.name) + (S.me.roles.length ? '<br>' + h(S.me.roles.join('、')) : '');
