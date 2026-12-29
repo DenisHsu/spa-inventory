@@ -21,7 +21,9 @@ const QTY_MAX = 9999;
 const COUNT_MAX = 99999;
 const TOKEN_VERIFY_URL = 'https://api.line.me/oauth2/v2.1/verify';
 const MAX_BODY_CHARS = 20000;        // 請求內容上限
-const AUTH_FAIL_PER_MIN = 60;        // 全系統每分鐘驗證失敗上限，超過就暫停呼叫 LINE（保護 UrlFetch 配額）
+const AUTH_FAIL_PER_MIN = 300;       // 全系統每分鐘驗證失敗上限；超過後只替已登記的員工呼叫 LINE（保護 UrlFetch 配額，又不讓攻擊者擋住員工登入）
+const LINE_ISSUER = 'https://access.line.me';
+const LINE_SUB_RE = /^U[0-9a-f]{32}$/;
 const USER_REQ_PER_MIN = 120;        // 每位使用者每分鐘請求上限
 const MAX_PENDING_USERS = 20;        // 待審核人數上限，避免被大量註冊灌爆
 // 這些錯誤不寫進系統日誌（避免被惡意請求灌爆），改用計數
@@ -174,8 +176,9 @@ function doPost(e) {
       throw new AppError('BAD_REQUEST', '請求格式錯誤');
     }
     const action = String(req.action || '');
-    const def = Object.prototype.hasOwnProperty.call(ACTIONS, action) ? ACTIONS[action] : null;
-    if (!def || !Object.prototype.hasOwnProperty.call(HANDLERS, action)) throw new AppError('BAD_REQUEST', '不支援的動作：' + action);
+    const okName = /^[A-Za-z]{1,40}$/.test(action);
+    const def = okName && Object.prototype.hasOwnProperty.call(ACTIONS, action) ? ACTIONS[action] : null;
+    if (!def || !Object.prototype.hasOwnProperty.call(HANDLERS, action)) throw new AppError('BAD_REQUEST', '不支援的動作' + (okName ? '：' + action : ''));
     if (action === 'ping') return json_({ ok: true, data: { pong: true, time: fmt_(new Date()) } });
 
     // 身分驗證在鎖外面做（可能呼叫 LINE API）
@@ -340,9 +343,12 @@ function authenticate_(req) {
   const hit = cache.get(key);
   if (hit) return JSON.parse(hit);
   if (cache.get('bad:' + key)) throw new AppError('AUTH_EXPIRED', '登入已過期，請重新從 LINE 開啟');
-  // 驗證失敗太多次（可能是攻擊）：暫停呼叫 LINE，保護配額
+  // 先在本地檢查 token 內容（簽章仍交給 LINE 驗證）：發行者、對象、到期、使用者ID 格式不對的直接拒絕，不浪費 LINE 呼叫
+  const claims = jwtClaims_(token);
+  if (!claimsOk_(claims, channelId)) throw new AppError('AUTH_EXPIRED', '登入已過期，請重新從 LINE 開啟');
+  // 驗證失敗太多次（可能是攻擊）：只替已登記的員工繼續驗證，其他人稍後再試
   const failKey = 'af:' + Math.floor(Date.now() / 60000);
-  if (Number(cache.get(failKey) || 0) >= AUTH_FAIL_PER_MIN) throw new AppError('RATE_LIMITED', '系統忙碌中，請稍後再試');
+  if (Number(cache.get(failKey) || 0) >= AUTH_FAIL_PER_MIN && !knownUser_(claims.sub)) throw new AppError('RATE_LIMITED', '系統忙碌中，請稍後再試');
 
   let res;
   try {
@@ -363,11 +369,39 @@ function authenticate_(req) {
     if (n === AUTH_FAIL_PER_MIN) log_('WARN', 'auth', '', '', 'AUTH_FAIL_BURST', '一分鐘內驗證失敗達 ' + n + ' 次，已暫停呼叫 LINE 驗證', 0);
     throw new AppError('AUTH_EXPIRED', '登入已過期，請重新從 LINE 開啟');
   }
-  const p = JSON.parse(res.getContentText());
+  let p;
+  try { p = JSON.parse(res.getContentText()); } catch (e) { throw new AppError('AUTH_SERVICE_UNAVAILABLE', 'LINE 驗證服務回應異常，請稍後再試'); }
+  // 縱深防禦：LINE 驗證通過後再確認一次發行者、對象、到期與使用者ID
+  if (!claimsOk_(p, channelId) || p.sub !== claims.sub) {
+    cache.put('bad:' + key, '1', 600);
+    log_('WARN', 'auth', '', '', 'AUTH_CLAIMS_MISMATCH', 'LINE 驗證回應的內容不符（iss/aud/sub/exp）', 0);
+    throw new AppError('AUTH_EXPIRED', '登入已過期，請重新從 LINE 開啟');
+  }
   const identity = { userId: p.sub, name: String(p.name || '').slice(0, 50) };
   const ttl = Math.min(3600, Math.max(0, Math.floor(p.exp - Date.now() / 1000) - 30));
   if (ttl > 60) cache.put(key, JSON.stringify(identity), ttl);
   return identity;
+}
+
+/** 取出 JWT 的內容（不驗簽，只用來預先過濾；真正的簽章驗證由 LINE 處理） */
+function jwtClaims_(token) {
+  try {
+    const part = token.split('.')[1];
+    const json = Utilities.newBlob(Utilities.base64DecodeWebSafe(part + '==='.slice((part.length + 3) % 4))).getDataAsString();
+    const c = JSON.parse(json);
+    return c && typeof c === 'object' ? c : null;
+  } catch (e) { return null; }
+}
+function claimsOk_(c, channelId) {
+  if (!c) return false;
+  const aud = Array.isArray(c.aud) ? c.aud.map(String) : [String(c.aud)];
+  const exp = Number(c.exp);
+  return c.iss === LINE_ISSUER && aud.indexOf(String(channelId)) >= 0 && LINE_SUB_RE.test(String(c.sub || '')) &&
+    isFinite(exp) && exp > Date.now() / 1000;
+}
+/** 是否為已登記在「人員權限」的 LINE 使用者 */
+function knownUser_(sub) {
+  try { return rows_(table_(SH.USERS)).some(u => u['LINE userId'] === sub); } catch (e) { return false; }
 }
 
 /** 簡單的每分鐘計數限制（CacheService，近似值即可） */

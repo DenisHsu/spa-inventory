@@ -261,7 +261,9 @@ function saveQueue() {
   const keep = S.queue.filter(q => q.status !== 'ok').concat(S.queue.filter(q => q.status === 'ok').slice(-20));
   S.queue = keep;
   if (!S.me) return;
-  try { localStorage.setItem(queueKey(), JSON.stringify(keep)); } catch (e) {}
+  // 個資最小化：已完成的只留顯示用的少量欄位；客戶姓名不寫進瀏覽器儲存
+  const slim = keep.map(q => { const o = Object.assign({}, q); delete o.customerName; if (o.status === 'ok') { delete o.note; delete o.result; } return o; });
+  try { localStorage.setItem(queueKey(), JSON.stringify(slim)); } catch (e) {}
 }
 function enqueue(item) {
   S.queue.push(Object.assign({ requestId: uid(), status: 'pending', tries: 0, createdAt: Date.now() }, item));
@@ -376,7 +378,7 @@ function go(mode) {
   if (mode === 'prod' && S.mode !== 'prod') PROD.tab = 'list';
   if (mode === 'new') { mode = 'prod'; PROD.tab = 'new'; } // 新增商品併入商品管理
   if (mode === 'customer') { mode = 'cust'; CUST.tab = 'history'; } // 舊連結（客戶紀錄）導到客戶管理
-  S.mode = TITLES[mode] ? mode : 'home';
+  S.mode = Object.prototype.hasOwnProperty.call(TITLES, mode) ? mode : 'home';
   const p = new URLSearchParams(location.search);
   p.delete('mode'); p.delete('liff.state'); // 網址不記住頁面，重新開啟一律回首頁
   history.replaceState(null, '', location.pathname + '?' + p.toString());
@@ -760,7 +762,8 @@ function viewCust(tab) {
   if (CUST.tab === 'new' && !can('客戶管理')) CUST.tab = 'list';
   const tabs = [['list', '客戶列表'], can('客戶管理') ? ['new', '新增客戶'] : null, ['history', '消費紀錄']].filter(Boolean);
   V('<div class="tabs">' + tabs.map(t => '<button data-act="ctab" data-arg="' + t[0] + '"' + (CUST.tab === t[0] ? ' class="on"' : '') + '>' + t[1] + '</button>').join('') + '</div><div id="cpane"></div>');
-  ({ list: custList, new: () => custForm(null), history: () => custHistory(null) })[CUST.tab]();
+  const views = { list: custList, new: () => custForm(null), history: () => custHistory(null) };
+  (Object.prototype.hasOwnProperty.call(views, CUST.tab) ? views[CUST.tab] : custList)();
 }
 const cpane = html => ($('cpane').innerHTML = html);
 
@@ -1309,6 +1312,13 @@ async function boot(refresh, nextMode) {
 }
 
 async function init() {
+  if (window.top !== window.self) { // 防點擊劫持：不允許被其他網站用 iframe 嵌入
+    document.body.textContent = '';
+    const m = document.createElement('p'); m.textContent = '為了安全，請直接從 LINE 開啟本系統'; m.style.cssText = 'padding:24px;font-size:18px';
+    document.body.appendChild(m);
+    try { window.top.location = window.self.location.href; } catch (e) {}
+    return;
+  }
   fetch(CONFIG.GAS_URL).catch(() => {}); // 先喚醒 Apps Script
   try { localStorage.removeItem('spa-inv-queue-v1'); } catch (e) {} // 舊版共用佇列
   let p = new URLSearchParams(location.search);
