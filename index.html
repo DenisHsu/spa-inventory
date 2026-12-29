@@ -108,6 +108,77 @@
   .kv:last-child { border-bottom: 0; }
   .kv .k { width: 84px; color: var(--muted); font-size: 14px; flex: none; padding-top: 2px; }
   .kv .v { flex: 1; font-weight: 600; word-break: break-all; }
+
+  /* 左緣滑動返回的提示 */
+  #swipeHint { position: fixed; left: 0; top: 50%; z-index: 70; width: 48px; height: 48px; border-radius: 50%; background: rgba(35,78,82,.85);
+    color: #fff; font-size: 30px; font-weight: 700; line-height: 46px; text-align: center; opacity: 0; transform: translate(-60px,-50%);
+    pointer-events: none; transition: opacity .15s, background .15s; }
+  #swipeHint.ready { background: var(--brand-2); }
+  /* ───── 側邊選單（電腦版才顯示） ───── */
+  #side { display: none; }
+  #side .brand { font-size: 20px; font-weight: 800; color: #fff; padding: 22px 20px 18px; }
+  #side .nav button { display: flex; align-items: center; gap: 12px; width: 100%; border: 0; background: transparent; color: #d7ebe9;
+    font-size: 17px; font-weight: 700; padding: 13px 20px; text-align: left; border-left: 4px solid transparent; cursor: pointer; }
+  #side .nav button span { font-size: 22px; width: 28px; text-align: center; }
+  #side .nav button:hover { background: rgba(255,255,255,.08); color: #fff; }
+  #side .nav button.on { background: rgba(255,255,255,.14); color: #fff; border-left-color: #81e6d9; }
+  #side .foot { margin-top: auto; padding: 16px 20px calc(16px + env(safe-area-inset-bottom)); color: #b2d8d4; font-size: 13px; }
+  button, .cust-item, .menu button { cursor: pointer; }
+
+  /* ───── 平板（9～12 吋，直向 768px 起；橫向 1024～1279px） ───── */
+  @media (min-width: 768px) {
+    header { padding-left: 24px; padding-right: 24px; }
+    header .title { font-size: 20px; }
+    main { max-width: 1040px; padding: 24px 24px calc(110px + env(safe-area-inset-bottom)); }
+    main, #ppane, #cpane, #pane { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
+    #pane:empty { display: none; }
+    main .card, main .alert, main .tabs { margin-bottom: 0; }
+    /* 佔滿整列的區塊：分頁、首頁選單、內層區塊、提示、列表結果 */
+    main > .tabs, main > .menu, main > .menu + .card, main > #ppane, main > #cpane, main > #pane, main > .alert,
+    #ppane > .alert, #cpane > .alert, #pane > .alert, #ppane > #pres, #ppane > #bres, #cpane > #cres, #cpane > #pane, #ppane > #pane,
+    #ppane > .card:has(+ #pres), #ppane > .card:has(+ #bres), #cpane > .card:has(+ #cres), #cpane > .card:has(+ #pane), .span2 { grid-column: 1 / -1; }
+    /* 只有一張卡片（表單、結果）：置中、不要拉太寬 */
+    main > .card:only-child, #ppane > .card:only-child, #cpane > .card:only-child, #pane > .card:only-child,
+    #ppane > .alert:only-child, #cpane > .alert:only-child { grid-column: 1 / -1; width: 100%; max-width: 680px; justify-self: center; }
+    /* 掃描卡片（查庫存、進貨、盤點）佔滿整列 */
+    main > .card:has(+ #pane) { grid-column: 1 / -1; }
+    /* 明細頁：QR Code 卡片固定在右欄，其他卡片依序排在左欄，避免左欄留白 */
+    #ppane:has(#print-area), #cpane:has(#print-area), #pane:has(#print-area) { grid-auto-flow: row dense; }
+    #ppane:has(#print-area) > .card:not(:has(#print-area)), #cpane:has(#print-area) > .card:not(:has(#print-area)),
+    #pane:has(#print-area) > .card:not(:has(#print-area)) { grid-column: 1; }
+    #ppane > .card:has(#print-area), #cpane > .card:has(#print-area), #pane > .card:has(#print-area) { grid-column: 2; grid-row: span 4; }
+    #ppane > .card:has(#print-area):only-child, #cpane > .card:has(#print-area):only-child { grid-column: 1 / -1; grid-row: auto; }
+    /* 列表：項目排成兩欄 */
+    #pres > .card, #bres > .card, #cres > .card { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 28px; }
+    #pres > .card > .muted:first-child, #bres > .card > .muted:first-child, #cres > .card > .muted:first-child { grid-column: 1 / -1; }
+    .menu { grid-template-columns: repeat(3, 1fr); gap: 16px; }
+    .menu button { padding: 30px 10px; font-size: 20px; }
+    .menu button span { font-size: 38px; }
+    .tabs button { font-size: 16px; padding: 12px 6px; }
+    .kv .k { width: 96px; }
+    .label-box img { width: 220px; height: 220px; }
+    #toast { left: 50%; right: auto; width: min(560px, calc(100% - 32px)); transform: translateX(-50%); }
+    #flash { left: 50%; right: auto; width: min(520px, calc(100% - 32px)); transform: translateX(-50%); }
+    .qbar .row { max-width: 1040px; }
+    #scanner #reader { max-width: 720px; margin: 0 auto; }
+  }
+
+  /* ───── 電腦（1280px 以上）：左側固定選單 ───── */
+  @media (min-width: 1280px) {
+    body.has-side { padding-left: 248px; }
+    body.has-side #side { display: flex; flex-direction: column; position: fixed; left: 0; top: 0; bottom: 0; width: 248px; z-index: 30;
+      background: var(--brand); overflow-y: auto; }
+    body.has-side #homeBtn { display: none !important; }
+    body.has-side header { background: #fff; color: var(--text); border-bottom: 1px solid var(--line); padding-top: 16px; padding-bottom: 16px; }
+    body.has-side header .title { font-size: 22px; }
+    body.has-side header .who { opacity: 1; color: var(--muted); }
+    main { max-width: 1240px; padding: 28px 32px calc(110px + env(safe-area-inset-bottom)); }
+    main, #ppane, #cpane, #pane { gap: 20px; }
+    #pres > .card, #bres > .card, #cres > .card { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .btn { font-size: 17px; padding: 14px; }
+    body.has-side .qbar { left: 248px; }
+    body.has-side #toast, body.has-side #flash { margin-left: 124px; }
+  }
   @media print {
     body * { visibility: hidden; }
     #print-area, #print-area * { visibility: visible; }
@@ -116,6 +187,7 @@
 </style>
 </head>
 <body>
+<nav id="side" aria-label="主選單"><div class="brand">芙洛雅 進銷存</div><div class="nav" id="sideNav"></div><div class="foot" id="sideFoot"></div></nav>
 <header>
   <button id="homeBtn" style="display:none">‹ 首頁</button>
   <div class="title" id="title">芙洛雅 進銷存</div>

@@ -166,7 +166,7 @@ function cooled(code) {
 const hasLiffScan = () => !S.dev && window.liff && liff.isApiAvailable && liff.isApiAvailable('scanCodeV2');
 const hasCamera = () => !!(window.Html5Qrcode && navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
 
-let qr = null, qrRunning = false, onDecode = null;
+let qr = null, qrRunning = false, onDecode = null, scannerFinish = null;
 /** 關閉掃描畫面時只暫停相機，同一次開啟 LIFF 期間不會再詢問相機權限 */
 function pauseCamera() { if (qr && qrRunning) { try { qr.pause(true); } catch (e) {} } }
 async function stopCamera() { if (qr) { try { await qr.stop(); } catch (e) {} try { qr.clear(); } catch (e) {} } qr = null; qrRunning = false; }
@@ -195,7 +195,14 @@ function openScanner({ title, continuous, onCode, placeholder }) {
       clearTimeout(idle);
       idle = setTimeout(() => { if (!done) $('scanMsg').textContent = '無法辨識：請把 QR Code 放進框內、靠近一點或補光，也可以手動輸入'; }, 6000);
     };
-    const finish = v => { if (done) return; done = true; clearTimeout(idle); onDecode = null; pauseCamera(); $('scanner').style.display = 'none'; resolve(v); };
+    const finish = v => {
+      if (done) return; done = true; clearTimeout(idle); onDecode = null; pauseCamera(); $('scanner').style.display = 'none';
+      scannerFinish = null;
+      if (history.state && history.state.ov === 'scan') { NAV.skipPop++; history.back(); } // 用按鈕關閉：把掃描那一筆返回紀錄拿掉
+      resolve(v);
+    };
+    scannerFinish = finish;
+    history.pushState(Object.assign({}, history.state || {}, { ov: 'scan' }), '', location.href); // 返回手勢會先關閉掃描
     const show = r => {
       if (!r) return;
       $('scanLast').textContent = (r.ok ? (r.caution ? '⚠ ' : '') : '✗ ') + r.msg;
@@ -345,21 +352,21 @@ document.addEventListener('click', e => {
   else if (a === 'retry') retryQ(arg);
   else if (a === 'drop') dropQ(arg);
   else if (a === 'print') window.print();
-  else if (a === 'ctab') { CUST.tab = arg; viewCust(); }
-  else if (a === 'cdetail') custDetail(arg);
-  else if (a === 'cedit') { if (CUST.current) custForm(CUST.current); }
-  else if (a === 'chist') { CUST.tab = 'history'; viewCust(); custHistory(arg); }
+  else if (a === 'ctab') { CUST.tab = arg; viewCust(); nav(); }
+  else if (a === 'cdetail') { custDetail(arg); nav({ d: 'c', a: arg }); }
+  else if (a === 'cedit') { if (CUST.current) { custForm(CUST.current); nav({ d: 'ce', a: CUST.current.customerId }); } }
+  else if (a === 'chist') { CUST.tab = 'history'; viewCust(); custHistory(arg); nav({ d: 'h', a: arg }); }
   else if (a === 'cdl') { if (CUST.current) downloadCustomerQr(CUST.current); }
   else if (a === 'pqr') productQrBox();
   else if (a === 'pdl') { const d = S.curProduct; if (d) downloadLabel(d.qrCode || 'SPA-' + d.productId, d.productId, d.name, d.spec); }
   else if (a === 'regen') regenQr(arg);
   else if (a === 'bulkqr') bulkQr(arg);
-  else if (a === 'ptab') { PROD.tab = arg; viewProd(); }
-  else if (a === 'pdetail') { if (PROD.tab !== 'list' || !$('ppane')) { PROD.tab = 'list'; viewProd(); } prodDetail(arg); }
-  else if (a === 'pedit') prodEdit();
-  else if (a === 'bdetail') { if (PROD.tab !== 'bundle' || !$('ppane')) { PROD.tab = 'bundle'; viewProd(); } bundleDetail(arg); }
-  else if (a === 'bedit') { if (BUN.current) bundleForm(BUN.current); }
-  else if (a === 'bnew') bundleForm(null);
+  else if (a === 'ptab') { PROD.tab = arg; viewProd(); nav(); }
+  else if (a === 'pdetail') { if (PROD.tab !== 'list' || !$('ppane')) { PROD.tab = 'list'; viewProd(); } prodDetail(arg); nav({ d: 'p', a: arg }); }
+  else if (a === 'pedit') { if (PROD.current) { prodEdit(); nav({ d: 'pe', a: PROD.current.qrCode }); } }
+  else if (a === 'bdetail') { if (PROD.tab !== 'bundle' || !$('ppane')) { PROD.tab = 'bundle'; viewProd(); } bundleDetail(arg); nav({ d: 'b', a: arg }); }
+  else if (a === 'bedit') { if (BUN.current) { bundleForm(BUN.current); nav({ d: 'be', a: BUN.current.bundleId }); } }
+  else if (a === 'bnew') { bundleForm(null); nav({ d: 'bn' }); }
   else if (a === 'bdl') { const b = BUN.current; if (b) downloadLabel(b.qrCode, b.bundleId, '🎁 ' + b.name, b.itemCount + ' 種商品'); }
   else if (a === 'bpick') { draftAdd(arg, true); }
   else if (a === 'bqty') { const [i, d] = arg.split(':').map(Number); draftQty(i, d); }
@@ -373,30 +380,124 @@ document.addEventListener('change', e => {
 
 // ─────────────── 路由 ───────────────
 const TITLES = { home: '芙洛雅 進銷存', sale: '銷貨', purchase: '進貨', stocktake: '盤點', stock: '查庫存', prod: '商品管理', cust: '客戶管理' };
-function go(mode) {
-  if (mode === 'cust' && S.mode !== 'cust') CUST.tab = 'list';
-  if (mode === 'prod' && S.mode !== 'prod') PROD.tab = 'list';
+function go(mode, opt) {
+  opt = opt || {};
+  if (!opt.keepTab && mode === 'cust' && S.mode !== 'cust') CUST.tab = 'list';
+  if (!opt.keepTab && mode === 'prod' && S.mode !== 'prod') PROD.tab = 'list';
   if (mode === 'new') { mode = 'prod'; PROD.tab = 'new'; } // 新增商品併入商品管理
   if (mode === 'customer') { mode = 'cust'; CUST.tab = 'history'; } // 舊連結（客戶紀錄）導到客戶管理
   S.mode = Object.prototype.hasOwnProperty.call(TITLES, mode) ? mode : 'home';
-  const p = new URLSearchParams(location.search);
-  p.delete('mode'); p.delete('liff.state'); // 網址不記住頁面，重新開啟一律回首頁
-  history.replaceState(null, '', location.pathname + '?' + p.toString());
   $('title').textContent = TITLES[S.mode];
   $('homeBtn').style.display = S.mode === 'home' ? 'none' : 'inline-block';
   window.scrollTo(0, 0);
   ({ home: viewHome, sale: viewSale, purchase: viewPurchase, stocktake: viewStocktake, stock: viewStock, prod: () => viewProd(), cust: () => viewCust() })[S.mode]();
-  renderQbar();
+  renderQbar(); renderSide();
+  nav(null, opt.replace);
 }
 $('homeBtn').onclick = () => go('home');
+
+// ─────────────── 返回上一頁：畫面上的按鈕、瀏覽器返回鍵、手機／平板返回手勢 ───────────────
+// 每次切換畫面都記一筆瀏覽器歷史（網址不變），iPhone／iPad 左緣滑動、Android 返回手勢都會回到上一個畫面。
+const NAV = { restoring: false, skipPop: 0, lastPop: 0 };
+function navUrl() {
+  const p = new URLSearchParams(location.search);
+  p.delete('mode'); p.delete('liff.state'); // 網址不記住頁面，重新開啟一律回首頁
+  const q = p.toString();
+  return location.pathname + (q ? '?' + q : '');
+}
+/** 記錄目前畫面；extra 例如 { d: 'p', a: 商品QR }（明細） */
+function nav(extra, replace) {
+  if (NAV.restoring) return;
+  const st = { m: S.mode };
+  if (S.mode === 'prod') st.t = PROD.tab;
+  if (S.mode === 'cust') st.t = CUST.tab;
+  Object.assign(st, extra || {});
+  const cur = history.state || {};
+  if (!replace && cur.m === st.m && cur.t === st.t && cur.d === st.d && cur.a === st.a && !cur.ov) return; // 同一個畫面不重複記錄
+  if (replace) history.replaceState(st, '', navUrl()); else history.pushState(st, '', navUrl());
+}
+/** 修改儲存後回到明細：目前在修改畫面就退回上一筆（明細會重新載入），返回時不會回到表單 */
+function afterEdit(editCode, render, st) {
+  const cur = history.state || {};
+  if (cur.d === editCode && !NAV.restoring) { history.back(); return; }
+  render(); nav(st, true);
+}
+const ST_STR = v => (typeof v === 'string' && v.length <= 60 ? v : '');
+function restoreState(st) {
+  const m = Object.prototype.hasOwnProperty.call(TITLES, st.m) ? st.m : 'home';
+  if (m === 'prod') PROD.tab = ['list', 'new', 'bundle'].indexOf(st.t) >= 0 ? st.t : 'list';
+  if (m === 'cust') CUST.tab = ['list', 'new', 'history'].indexOf(st.t) >= 0 ? st.t : 'list';
+  go(m, { keepTab: true });
+  const a = ST_STR(st.a);
+  if (m === 'prod' && a && (st.d === 'p' || st.d === 'pe')) prodDetail(a);          // 從修改畫面返回 → 明細
+  else if (m === 'prod' && a && (st.d === 'b' || st.d === 'be')) bundleDetail(a);
+  else if (m === 'prod' && st.d === 'bn') bundleForm(null);
+  else if (m === 'cust' && a && (st.d === 'c' || st.d === 'ce')) custDetail(a);
+  else if (m === 'cust' && a && st.d === 'h') custHistory(a);
+}
+window.addEventListener('popstate', e => {
+  if (NAV.skipPop) { NAV.skipPop--; return; }
+  NAV.lastPop = Date.now();
+  if (scannerFinish) { scannerFinish(null); return; }                 // 掃描畫面開著：返回＝關閉掃描
+  if (!S.me || !S.me.active) return;
+  const st = e.state && typeof e.state === 'object' && e.state.m ? e.state : { m: 'home' };
+  NAV.restoring = true;
+  try { restoreState(st); } finally { NAV.restoring = false; }
+  hideFlash();
+});
+/**
+ * 左緣往右滑＝返回（手機、平板）。系統本身有返回手勢時（iOS 左緣滑動、Android 返回）由系統處理，
+ * 這裡只在系統沒有反應時補上，避免一次滑動返回兩頁。
+ */
+(function edgeSwipe() {
+  if (!('ontouchstart' in window)) return;
+  const EDGE = 28, MIN = 80;
+  let sx = 0, sy = 0, dx = 0, tracking = false, startAt = 0;
+  const hint = document.createElement('div'); hint.id = 'swipeHint'; hint.textContent = '‹'; hint.setAttribute('aria-hidden', 'true');
+  document.body.appendChild(hint);
+  const canBack = () => !!scannerFinish || !!(history.state && history.state.m && history.state.m !== 'home') || (S.mode && S.mode !== 'home');
+  const hide = () => { hint.style.opacity = '0'; hint.style.transform = 'translate(-60px,-50%)'; };
+  window.addEventListener('touchstart', e => {
+    const t = e.touches[0];
+    tracking = e.touches.length === 1 && t.clientX <= EDGE && canBack() && !!(S.me && S.me.active);
+    sx = t.clientX; sy = t.clientY; dx = 0; startAt = Date.now();
+  }, { passive: true });
+  window.addEventListener('touchmove', e => {
+    if (!tracking) return;
+    const t = e.touches[0]; dx = t.clientX - sx; const dy = Math.abs(t.clientY - sy);
+    if (dy > 60 && dy > dx) { tracking = false; hide(); return; }   // 主要是上下捲動，不算返回
+    const k = Math.max(0, Math.min(dx, 120));
+    hint.style.opacity = String(Math.min(1, k / MIN)); hint.style.transform = 'translate(' + (k - 60) + 'px,-50%)';
+    hint.classList.toggle('ready', dx >= MIN);
+  }, { passive: true });
+  const end = () => {
+    if (!tracking) return; tracking = false; hide();
+    if (dx < MIN) return;
+    setTimeout(() => { if (NAV.lastPop < startAt) history.back(); }, 320);  // 系統手勢已經返回就不再返回一次
+  };
+  window.addEventListener('touchend', end, { passive: true });
+  window.addEventListener('touchcancel', () => { tracking = false; hide(); }, { passive: true });
+})();
 const V = html => ($('view').innerHTML = html);
 
 // ─────────────── 首頁 ───────────────
+/** 主選單（首頁圖示與電腦版左側選單共用；依權限顯示） */
+const navItems = () => [
+  ['sale', '🛒', '銷貨', can('銷貨')], ['purchase', '📦', '進貨', can('進貨')], ['stocktake', '📋', '盤點', can('盤點')],
+  ['stock', '🔍', '查庫存', true], ['cust', '👥', '客戶管理', canCustList()], ['prod', '🏷️', '商品管理', true],
+].filter(x => x[3]);
+/** 電腦版左側選單：只有已核准的員工才顯示；目前頁面標示為選取 */
+function renderSide() {
+  const on = !!(S.me && S.me.active);
+  document.body.classList.toggle('has-side', on);
+  const nav = $('sideNav'); if (!nav) return;
+  if (!on) { nav.innerHTML = ''; return; }
+  nav.innerHTML = [['home', '🏠', '首頁']].concat(navItems()).map(x =>
+    '<button data-act="go" data-arg="' + x[0] + '"' + (S.mode === x[0] ? ' class="on" aria-current="page"' : '') + '><span>' + x[1] + '</span>' + x[2] + '</button>').join('');
+  $('sideFoot').textContent = (S.me.name || '') + (S.me.roles && S.me.roles.length ? '・' + S.me.roles.join('、') : '');
+}
 function viewHome() {
-  const items = [
-    ['sale', '🛒', '銷貨', can('銷貨')], ['purchase', '📦', '進貨', can('進貨')], ['stocktake', '📋', '盤點', can('盤點')],
-    ['stock', '🔍', '查庫存', true], ['cust', '👥', '客戶管理', canCustList()], ['prod', '🏷️', '商品管理', true],
-  ].filter(x => x[3]);
+  const items = navItems();
   const batch = S.me.activeBatch;
   V('<div class="menu">' + items.map(x => '<button data-act="go" data-arg="' + x[0] + '"><span>' + x[1] + '</span>' + x[2] + '</button>').join('') + '</div>' +
     '<div class="card" style="margin-top:12px"><div class="muted">盤點批次：' + (batch ? h(batch.name) + '（進行中）' : '目前沒有') + '</div>' +
@@ -799,7 +900,7 @@ function custList() {
     const v = await scanOnce('掃描客戶 QR Code', '或輸入客戶ID，例如 C0001'); if (!v) return;
     const p = parseCustomer(v);
     if (p.error) { feedback(false); return flash('err', '客戶無法辨識', p.error, 2400); }
-    feedback(true); custDetail(p.id);
+    feedback(true); custDetail(p.id); nav({ d: 'c', a: p.id });
   };
   run();
 }
@@ -871,8 +972,8 @@ function custForm(c) {
     feedback(true);
     if (edit) {
       toast(r.data.changed && r.data.changed.length ? '✓ 已更新：' + r.data.changed.join('、') : '沒有變更', 'ok');
-      custDetail(c.customerId);
-    } else custCreated(r.data);
+      afterEdit('ce', () => custDetail(c.customerId), { d: 'c', a: c.customerId });
+    } else { custCreated(r.data); nav({ d: 'c', a: r.data.customerId }, true); }
   };
   const showErr = m => { feedback(false); $('cerr').innerHTML = '<div class="alert err" style="margin-top:12px">' + h(m) + '</div>'; };
   $('csave').onclick = () => save(false);
@@ -985,7 +1086,7 @@ function prodList() {
   $('pscan').onclick = async () => {
     const v = await scanOnce('掃描商品 QR Code', '或輸入商品ID，例如 AE-01'); if (!v) return;
     const id = resolveScan(v); if (!id) return;
-    feedback(true); prodDetail(qrFor(id));
+    feedback(true); prodDetail(qrFor(id)); nav({ d: 'p', a: qrFor(id) });
   };
   run();
 }
@@ -1046,7 +1147,7 @@ function prodEdit() {
     feedback(true);
     patchLocal(String(d.productId).toUpperCase(), { name: r.data.name, warehouse: r.data.warehouse });
     toast(r.data.changed.length ? '✓ 已更新：' + r.data.changed.join('、') : '沒有變更', 'ok');
-    prodDetail(d.qrCode);
+    afterEdit('pe', () => prodDetail(d.qrCode), { d: 'p', a: d.qrCode });
   };
 }
 
@@ -1087,7 +1188,7 @@ function bundleList() {
     const s = String(v).trim().toUpperCase().replace(/\s+/g, '');
     const id = isBundleQr(s) ? s.slice(BUNDLE_QR_PREFIX.length) : BUNDLE_ID_RE.test(s) ? s : null;
     if (!id) { feedback(false); return flash('err', '不是商品組合的 QR Code', isCustomerQr(s) ? '這是客戶的 QR Code' : '請掃描 SPA-SET- 開頭的組合 QR Code', 2400); }
-    feedback(true); bundleDetail(id);
+    feedback(true); bundleDetail(id); nav({ d: 'b', a: id });
   };
   run();
 }
@@ -1177,7 +1278,8 @@ function bundleForm(b) {
     feedback(true);
     if (edit) toast(r.data.changed && r.data.changed.length ? '✓ 已更新：' + r.data.changed.join('、') : '沒有變更', 'ok');
     else toast('✓ 已建立組合 ' + r.data.bundleId + (r.data.qrSaved ? '，QR Code 已存到雲端硬碟' : ''), 'ok', 3500);
-    bundleDetail(r.data.bundleId);
+    if (edit) afterEdit('be', () => bundleDetail(r.data.bundleId), { d: 'b', a: r.data.bundleId });
+    else { bundleDetail(r.data.bundleId); nav({ d: 'b', a: r.data.bundleId }, true); }
   };
   $('bsave').onclick = () => save(false);
   if (!edit) $('bn').focus();
@@ -1307,7 +1409,7 @@ async function boot(refresh, nextMode) {
       '<button class="btn" data-act="reload">重新整理</button></div>');
     return;
   }
-  go(nextMode || (refresh ? S.mode : 'home')); // 開啟系統一律從首頁開始
+  go(nextMode || (refresh ? S.mode : 'home'), { replace: true, keepTab: !!refresh }); // 開啟系統一律從首頁開始
   pump();
 }
 
