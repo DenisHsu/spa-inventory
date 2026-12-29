@@ -41,6 +41,8 @@ const SH = {
   REQUESTS: '請求紀錄',
   CUSTOMERS: '客戶資料',
   WAREHOUSES: '庫別',
+  BUNDLES: '商品組合',
+  BUNDLE_ITEMS: '商品組合明細',
 };
 
 const PRODUCT_ID_RE = /^[A-Z]{1,4}-\d{2,}$/;      // 新商品的ID格式，例：AE-01、AC-001、A-12
@@ -48,7 +50,18 @@ const PRODUCT_ID_RE = /^[A-Z]{1,4}-\d{2,}$/;      // 新商品的ID格式，例�
 const PRODUCT_CODE_RE = /^[A-Z0-9][A-Z0-9+\-_.]{0,39}$/;
 const CUSTOMER_ID_RE = /^[A-Z0-9_-]{1,30}$/;       // 例：C0001
 const CUSTOMER_QR_PREFIX = 'SPA-CUS-';             // 客戶 QR 內容 = SPA-CUS- + 客戶ID
-const QR_FOLDERS = { product: '商品QRCode', customer: '客戶QRCode' };
+const QR_FOLDERS = { product: '商品QRCode', customer: '客戶QRCode', bundle: '組合QRCode' };
+const BUNDLE_QR_PREFIX = 'SPA-SET-';               // 組合 QR 內容 = SPA-SET- + 組合ID
+const BUNDLE_ID_RE = /^B\d{3,6}$/;                 // 例：B001
+const BUNDLE_NAME_MAX = 60;
+const BUNDLE_ITEMS_MAX = 20;                       // 一個組合最多幾種商品
+const BUNDLE_ITEM_QTY_MAX = 99;                    // 組合內每種商品的數量上限
+// QR 種類 → 所在工作表與 ID 欄
+const QR_KINDS = {
+  product: { sheet: '商品資料', key: '商品ID' },
+  customer: { sheet: '客戶資料', key: '客戶ID' },
+  bundle: { sheet: '商品組合', key: '組合ID' },
+};
 const QR_BATCH_LIMIT = 40;                         // 每次最多產生幾張 QR 圖（避免超過執行時間）
 const CUSTOMER_NAME_MAX = 50;
 const PHONE_RE = /^\+?\d{6,15}$/;                   // 正規化後：可有開頭 +，6～15 位數字
@@ -60,7 +73,9 @@ const REQUIRED_HEADERS = {
   [SH.WAREHOUSES]: ['庫別名稱', '啟用狀態', '說明'],
   [SH.CUSTOMERS]: ['客戶ID', '客戶名稱', '電話', 'QR編碼', 'QR圖片', '啟用狀態', '建立時間', '備註', '檢查結果', '建立人', '修改人', '修改時間'],
   [SH.CATEGORIES]: ['分類名稱', '分類代碼', '最後流水號', '啟用狀態'],
-  [SH.LEDGER]: ['異動ID', 'RequestID', '異動時間', '異動類型', '商品ID', '商品名稱', '掃描碼', '數量', '庫存變化', '操作人', '操作人UserID', '關聯ID/單號', '狀態', '原因/備註', '客戶編號'],
+  [SH.LEDGER]: ['異動ID', 'RequestID', '異動時間', '異動類型', '商品ID', '商品名稱', '掃描碼', '數量', '庫存變化', '操作人', '操作人UserID', '關聯ID/單號', '狀態', '原因/備註', '客戶編號', '組合'],
+  [SH.BUNDLES]: ['組合ID', '組合名稱', 'QR編碼', '商品內容', 'QR圖片', 'QR圖檔名稱', '啟用狀態', '備註', '建立人', '建立時間', '修改人', '修改時間'],
+  [SH.BUNDLE_ITEMS]: ['組合ID', '商品ID', '數量', '排序'],
   [SH.BATCHES]: ['批次ID', '批次名稱', '狀態', '建立人', '建立人UserID', '開始時間', '結案時間', '結案人', '備註'],
   [SH.SESSIONS]: ['SessionID', '批次ID', '商品ID', '商品名稱', '盤點人', '盤點人UserID', '開始時間', '到期時間', '開始時系統庫存', '狀態', '結束時間', '解除人', '解除原因'],
   [SH.COUNTS]: ['盤點紀錄ID', 'RequestID', '批次ID', 'SessionID', '商品ID', '商品名稱', '盤點次數', '系統庫存(提交時)', '實際數量', '差異(實際-系統)', '盤點人', '盤點人UserID', '提交時間', '狀態', '審核人', '審核時間', '調整異動ID', '備註'],
@@ -84,6 +99,7 @@ const PERM = {
   ROLE_ASSIGN: '指派角色',
   CUSTOMER_VIEW: '查詢客戶紀錄',
   CUSTOMER_MANAGE: '客戶管理',
+  BUNDLE_MANAGE: '商品組合管理',
 };
 
 const TX = { PURCHASE: '進貨', SALE: '銷貨', ADJUST: '盤點調整', REVERSAL: '沖銷' };
@@ -104,6 +120,11 @@ const ACTIONS = {
   productList:       { perm: null },               // 所有已啟用的人都能查商品
   productDetail:     { perm: null },
   productUpdate:     { perm: PERM.PRODUCT_CREATE, write: true }, // 只能改商品名稱與庫別
+  bundleList:        { perm: null },               // 所有已啟用的人都能查組合
+  bundleDetail:      { perm: null },
+  bundleCreate:      { perm: PERM.BUNDLE_MANAGE, write: true },
+  bundleUpdate:      { perm: PERM.BUNDLE_MANAGE, write: true },
+  bundleLookup:      { perm: PERM.SALE },          // 銷貨時掃組合 QR
   syncMissingQr:     { perm: null },               // 同上；自己處理鎖（產生圖檔時不佔用鎖）
   lookup:            { perm: null },
   stockQuery:        { perm: null },
@@ -245,6 +266,11 @@ const HANDLERS = {
   productList: (req) => productList_(req),
   productDetail: (req) => productDetail_(req),
   productUpdate: (req, user) => productUpdate_(req, user),
+  bundleList: (req) => bundleList_(req),
+  bundleDetail: (req) => bundleDetail_(req),
+  bundleCreate: (req, user) => bundleCreate_(req, user),
+  bundleUpdate: (req, user) => bundleUpdate_(req, user),
+  bundleLookup: (req) => bundleLookup_(req),
   customerLookup: (req, user) => {
     if (user.perms.indexOf(PERM.SALE) < 0 && user.perms.indexOf(PERM.CUSTOMER_VIEW) < 0) throw new AppError('PERMISSION_DENIED', '沒有查詢客戶的權限');
     const c = findCustomer_(customerId_(req.customerId));
@@ -256,6 +282,7 @@ const HANDLERS = {
       txId: r['異動ID'], time: fmt_(r['異動時間']), type: r['異動類型'], productId: r['商品ID'],
       name: r['商品名稱'], quantity: r['數量'], change: r['庫存變化'], by: r['操作人'],
       status: r['狀態'], note: String(r['原因/備註'] || '').replace(/^'/, ''), ref: r['關聯ID/單號'],
+      bundle: String(r['組合'] || ''),
     }));
   },
   lookup: (req) => lookup_(req),
@@ -809,13 +836,13 @@ function customerUpdate_(req, user) {
  */
 function saveQr_(kind, id, label, row, overwrite, qrText) {
   const folder = qrFolder_(kind);
-  const text = qrText || (kind === 'product' ? 'SPA-' + id : CUSTOMER_QR_PREFIX + id);
+  const text = qrText || (kind === 'product' ? 'SPA-' + id : kind === 'bundle' ? BUNDLE_QR_PREFIX + id : CUSTOMER_QR_PREFIX + id);
   const file = folder.createFile(qrPng_(text, safeFileName_(id + ' ' + (label || ''))));
   const url = file.getUrl();
   let old = '';
   withLock_(() => {
-    const t = table_(kind === 'product' ? SH.PRODUCTS : SH.CUSTOMERS);
-    const iId = t.headers.indexOf(kind === 'product' ? '商品ID' : '客戶ID'), iQr = t.headers.indexOf('QR圖片');
+    const t = table_(QR_KINDS[kind].sheet);
+    const iId = t.headers.indexOf(QR_KINDS[kind].key), iQr = t.headers.indexOf('QR圖片');
     // 用 ID 確認列沒有移動，才寫回
     if (String(t.sh.getRange(row, iId + 1).getValue()).trim().toUpperCase() !== id) throw new Error('資料列已移動：' + id);
     old = String(t.sh.getRange(row, iQr + 1).getValue() || '');
@@ -848,10 +875,17 @@ function saveCustomerQr_(id, name, row) { return saveQr_('customer', id, name, r
  * QR 內容不變（商品 SPA-商品ID、客戶 SPA-CUS-客戶ID），已經貼出去的舊標籤照樣能掃。
  */
 function regenerateQr_(req, user) {
-  const kind = req.kind === 'product' ? 'product' : req.kind === 'customer' ? 'customer' : null;
-  if (!kind) throw new AppError('BAD_REQUEST', 'kind 必須是 product 或 customer');
+  const kind = ['product', 'customer', 'bundle'].indexOf(req.kind) >= 0 ? req.kind : null;
+  if (!kind) throw new AppError('BAD_REQUEST', 'kind 必須是 product、customer 或 bundle');
   let id, label, row, t, r, qrText;
-  if (kind === 'product') {
+  if (kind === 'bundle') {
+    requirePerm_(user, PERM.BUNDLE_MANAGE);
+    r = bundleRow_(req.id);
+    id = String(r['組合ID']).trim().toUpperCase(); label = r['組合名稱'];
+    t = table_(SH.BUNDLES);
+    qrText = BUNDLE_QR_PREFIX + id;
+    if (r['QR編碼'] !== qrText) update_(t, r._row, { 'QR編碼': qrText });
+  } else if (kind === 'product') {
     requirePerm_(user, PERM.PRODUCT_CREATE);
     const raw = String(req.id == null ? '' : req.id).trim().toUpperCase().replace(/\s+/g, '');
     r = productByQr_(raw.indexOf('SPA-') === 0 ? raw : 'SPA-' + raw);
@@ -889,8 +923,8 @@ function regenerateQr_(req, user) {
  * 同一時間只允許一個人在跑，避免兩邊各產生一份檔案。
  */
 function syncMissingQr_(req, user) {
-  const kind = req.kind === 'customer' ? 'customer' : 'product';
-  requirePerm_(user, kind === 'product' ? PERM.PRODUCT_CREATE : PERM.CUSTOMER_MANAGE);
+  const kind = req.kind === 'customer' ? 'customer' : req.kind === 'bundle' ? 'bundle' : 'product';
+  requirePerm_(user, kind === 'product' ? PERM.PRODUCT_CREATE : kind === 'bundle' ? PERM.BUNDLE_MANAGE : PERM.CUSTOMER_MANAGE);
   const cache = CacheService.getScriptCache();
   const key = 'qrsync:running';
   if (cache.get(key)) throw new AppError('BUSY', '有人正在產生 QR Code，請稍後再試');
@@ -911,7 +945,8 @@ function checkQrFiles() {
   const started = Date.now();
   refresh_();
   const lost = [];
-  [['product', SH.PRODUCTS, '商品ID'], ['customer', SH.CUSTOMERS, '客戶ID']].forEach(([kind, name, key]) => {
+  [['product', SH.PRODUCTS, '商品ID'], ['customer', SH.CUSTOMERS, '客戶ID'], ['bundle', SH.BUNDLES, '組合ID']].forEach(([kind, name, key]) => {
+    if (!hasSheet_(name)) return;
     rows_(table_(name)).forEach(r => {
       const url = String(r['QR圖片'] || '');
       if (!url || Date.now() - started > 3 * 60 * 1000) return;
@@ -949,8 +984,8 @@ function renameQrAndRecord_(kind, id, row, url, label) {
   const fileName = renameQrFile_(url, label);
   if (!fileName) return;
   withLock_(() => {
-    const t = table_(kind === 'product' ? SH.PRODUCTS : SH.CUSTOMERS);
-    const iName = t.headers.indexOf('QR圖檔名稱'), iId = t.headers.indexOf(kind === 'product' ? '商品ID' : '客戶ID');
+    const t = table_(QR_KINDS[kind].sheet);
+    const iName = t.headers.indexOf('QR圖檔名稱'), iId = t.headers.indexOf(QR_KINDS[kind].key);
     if (iName >= 0 && String(t.sh.getRange(row, iId + 1).getValue()).trim().toUpperCase() === id) t.sh.getRange(row, iName + 1).setValue(fileName);
   });
 }
@@ -963,7 +998,8 @@ function fillQrFileNames() {
   const out = [];
   withLock_(() => {
     refresh_();
-    [SH.PRODUCTS, SH.CUSTOMERS].forEach(name => {
+    [SH.PRODUCTS, SH.CUSTOMERS, SH.BUNDLES].forEach(name => {
+      if (!hasSheet_(name)) return;
       const t = table_(name);
       if (t.headers.indexOf('QR圖檔名稱') < 0) return;
       let n = 0;
@@ -997,7 +1033,7 @@ function customerHistory_(req) {
     it.quantity += Number(r['數量']) || 0;
     it.times += 1;
     if (t instanceof Date && (!it.last || t > it.last)) it.last = t;
-    lines.push({ time: t, productId: id, name: r['商品名稱'], quantity: r['數量'], by: r['操作人'], note: String(r['原因/備註'] || '').replace(/^'/, '') });
+    lines.push({ time: t, productId: id, name: r['商品名稱'], quantity: r['數量'], by: r['操作人'], note: String(r['原因/備註'] || '').replace(/^'/, ''), bundle: String(r['組合'] || '').replace(/^'/, '') });
   });
   const products = Object.keys(items).map(k => items[k])
     .sort((a, b) => (b.last ? b.last.getTime() : 0) - (a.last ? a.last.getTime() : 0))
@@ -1020,6 +1056,7 @@ function findProduct_(req) {
   if (!raw) throw new AppError('BAD_REQUEST', '請掃描 QR Code 或輸入商品ID');
   if (raw.indexOf('SPA-') === 0) raw = raw.slice(4);
   if (raw.indexOf('CUS-') === 0) throw new AppError('WRONG_QR_TYPE', '這是客戶的 QR Code，不是商品');
+  if (isBundleCode_('SPA-' + raw)) throw new AppError('WRONG_QR_TYPE', '這是商品組合的 QR Code，只能在銷貨使用');
   if (!PRODUCT_CODE_RE.test(raw)) throw new AppError('INVALID_PRODUCT_ID', '商品ID格式不正確，例如 AE-01');
   // 先比對商品ID，再比對 QR編碼（舊資料的商品ID可能是中文，例如 QR編碼 SPA-A-68）
   const list = rows_(table_(SH.PRODUCTS));
@@ -1032,6 +1069,7 @@ function findProduct_(req) {
 function productByQr_(qr) {
   const code = String(qr || '').trim().toUpperCase();
   if (code.indexOf(CUSTOMER_QR_PREFIX) === 0) throw new AppError('WRONG_QR_TYPE', '這是客戶的 QR Code，不是商品');
+  if (isBundleCode_(code)) throw new AppError('WRONG_QR_TYPE', '這是商品組合的 QR Code，只能在銷貨使用');
   if (code.indexOf('SPA-') !== 0 || !PRODUCT_CODE_RE.test(code.slice(4))) throw new AppError('INVALID_QR', '不是本系統的商品 QR Code');
   // QR編碼欄可能還沒補（人工新增的商品），所以也用「SPA-商品ID」比對
   const list = rows_(table_(SH.PRODUCTS));
@@ -1066,6 +1104,7 @@ function stockOf_(p) {
 function moveStock_(req, user, type) {
   const qty = intIn_(req.quantity, 1, QTY_MAX, '數量');
   const customerId = type === TX.SALE ? findCustomer_(customerId_(req.customerId)).id : '';
+  const bundle = type === TX.SALE && req.bundleId ? bundleTag_(req.bundleId) : '';
   const p = productByQr_(req.qrCode);
   assertNotLocked_(p);
   const before = stockOf_(p);
@@ -1078,9 +1117,9 @@ function moveStock_(req, user, type) {
     '異動ID': txId, 'RequestID': req.requestId, '異動時間': new Date(), '異動類型': type,
     '商品ID': p['商品ID'], '商品名稱': p['商品名稱'], '掃描碼': p['QR編碼'], '數量': qty,
     '庫存變化': change, '操作人': safe_(user.name), '操作人UserID': user.userId,
-    '關聯ID/單號': '', '狀態': '有效', '原因/備註': safe_(str_(req.note, 200)), '客戶編號': customerId,
+    '關聯ID/單號': '', '狀態': '有效', '原因/備註': safe_(str_(req.note, 200)), '客戶編號': customerId, '組合': bundle,
   });
-  return productView_(p, { txId: txId, type: type, quantity: qty, customerId: customerId, stockBefore: before, stockAfter: before + change });
+  return productView_(p, { txId: txId, type: type, quantity: qty, customerId: customerId, bundle: bundle, stockBefore: before, stockAfter: before + change });
 }
 
 function reverse_(req, user) {
@@ -1421,7 +1460,7 @@ function saveRequest_(requestId, action, userId, result) {
 const tableCache_ = {};
 
 // 每次請求一開始批次讀取的工作表（請求紀錄、系統日誌不在內）
-const PRELOAD = [SH.PRODUCTS, SH.CATEGORIES, SH.LEDGER, SH.BATCHES, SH.SESSIONS, SH.COUNTS, SH.USERS, SH.ROLES, SH.CUSTOMERS, SH.WAREHOUSES];
+const PRELOAD = [SH.PRODUCTS, SH.CATEGORIES, SH.LEDGER, SH.BATCHES, SH.SESSIONS, SH.COUNTS, SH.USERS, SH.ROLES, SH.CUSTOMERS, SH.WAREHOUSES, SH.BUNDLES, SH.BUNDLE_ITEMS];
 
 /**
  * 用 Sheets 進階服務一次讀取多張表（一個 API 呼叫），比逐張讀快很多。
@@ -1430,13 +1469,16 @@ const PRELOAD = [SH.PRODUCTS, SH.CATEGORIES, SH.LEDGER, SH.BATCHES, SH.SESSIONS,
 function preload_() {
   if (typeof Sheets === 'undefined') return;
   const ss = SpreadsheetApp.getActive();
+  const have = {};
+  ss.getSheets().forEach(sh => { have[sh.getName()] = 1; });
+  const names = PRELOAD.filter(n => have[n]);
   const res = Sheets.Spreadsheets.Values.batchGet(ss.getId(), {
-    ranges: PRELOAD.map(n => "'" + n + "'"),
+    ranges: names.map(n => "'" + n + "'"),
     valueRenderOption: 'UNFORMATTED_VALUE',
     dateTimeRenderOption: 'SERIAL_NUMBER',
   });
   (res.valueRanges || []).forEach((vr, i) => {
-    const name = PRELOAD[i];
+    const name = names[i];
     const vals = vr.values || [];
     const headers = (vals[0] || []).map(h => String(h).trim());
     const isDate = headers.map(h => /時間$/.test(h));
@@ -1651,25 +1693,29 @@ function notify_(msg) {
  */
 function syncQrCodes(opts) {
   opts = opts && typeof opts === 'object' && !opts.triggerUid && !opts.authMode ? opts : {}; // 排程呼叫時會傳入事件物件
-  const onlyKind = opts.kind === 'product' || opts.kind === 'customer' ? opts.kind : null;
+  const onlyKind = ['product', 'customer', 'bundle'].indexOf(opts.kind) >= 0 ? opts.kind : null;
   const budgetMs = opts.budgetMs || 4 * 60 * 1000;
   const started = Date.now();
   // 第 1 步：在鎖內補齊編號（很快）
-  withLock_(() => { refresh_(); fillProductCodes_(); fillCustomerCodes_(); });
+  withLock_(() => { refresh_(); fillProductCodes_(); fillCustomerCodes_(); fillBundleCodes_(); });
 
   // 第 2 步：產生圖檔（較慢，不佔用鎖，避免卡住 LINE 上的操作）
   refresh_();
   const jobs = [];
   // 商品：以「QR編碼」為準（就是實際被掃描的內容）。商品ID 不是標準格式（例如 AC-20B、4k、中文）的舊資料也一樣產生
   const seenQr = {};
-  if (onlyKind !== 'customer') rows_(table_(SH.PRODUCTS)).forEach(p => {
+  if (!onlyKind || onlyKind === 'product') rows_(table_(SH.PRODUCTS)).forEach(p => {
     const id = String(p['商品ID']).trim().toUpperCase();
     const code = String(p['QR編碼'] || '').trim();
     if (!id || p['QR圖片'] || !/^SPA-[\x21-\x7e]{1,40}$/.test(code) || code.indexOf(CUSTOMER_QR_PREFIX) === 0 || seenQr[code]) return;
     seenQr[code] = 1;
     jobs.push({ kind: 'product', id: id, text: code, label: p['商品名稱'] });
   });
-  if (onlyKind !== 'product') rows_(table_(SH.CUSTOMERS)).forEach(c => {
+  if (!onlyKind || onlyKind === 'bundle') bundleRows_(true).forEach(b => {
+    const id = String(b['組合ID']).trim().toUpperCase();
+    if (!b['QR圖片'] && BUNDLE_ID_RE.test(id) && b['QR編碼'] === BUNDLE_QR_PREFIX + id) jobs.push({ kind: 'bundle', id: id, text: b['QR編碼'], label: b['組合名稱'] });
+  });
+  if (!onlyKind || onlyKind === 'customer') rows_(table_(SH.CUSTOMERS)).forEach(c => {
     const id = String(c['客戶ID']).trim().toUpperCase();
     if (!c['QR圖片'] && CUSTOMER_ID_RE.test(id) && c['QR編碼'] === CUSTOMER_QR_PREFIX + id && !c['檢查結果']) {
       jobs.push({ kind: 'customer', id: id, text: c['QR編碼'], label: c['客戶名稱'] });
@@ -1692,13 +1738,10 @@ function syncQrCodes(opts) {
   if (done.length) {
     withLock_(() => {
       refresh_();
-      const pt = table_(SH.PRODUCTS), ct = table_(SH.CUSTOMERS);
-      const pRows = rows_(pt), cRows = rows_(ct);
       done.forEach(d => {
-        const list = d.kind === 'product' ? pRows : cRows;
-        const key = d.kind === 'product' ? '商品ID' : '客戶ID';
-        const r = list.find(x => String(x[key]).trim().toUpperCase() === d.id);
-        const t = d.kind === 'product' ? pt : ct;
+        const t = table_(QR_KINDS[d.kind].sheet);
+        const key = QR_KINDS[d.kind].key;
+        const r = rows_(t).find(x => String(x[key]).trim().toUpperCase() === d.id);
         if (r && !r['QR圖片']) update_(t, r._row, onlyExisting_(t, { 'QR圖片': d.url, 'QR圖檔名稱': d.name }));
       });
     });
@@ -1792,6 +1835,264 @@ function safeFileName_(s) {
   return String(s).replace(/[\\/:*?"<>|#%&{}$!'@+`=\r\n\t]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || 'qrcode';
 }
 
+
+// ───────────────────────────── 商品組合 ─────────────────────────────
+// 「商品組合」一列一個組合；「商品組合明細」一列一個商品（組合ID、商品ID、數量、排序）。
+// 組合沒有價格：銷貨時掃組合 QR，把裡面的商品依數量帶入本次銷貨，送出時仍是每個商品各一筆銷貨，並在「組合」欄記錄來源。
+
+function hasSheet_(name) {
+  if (tableCache_[name]) return true;
+  return !!SpreadsheetApp.getActive().getSheetByName(name);
+}
+function isBundleCode_(code) {
+  const c = String(code || '').trim().toUpperCase();
+  return c.indexOf(BUNDLE_QR_PREFIX) === 0 && BUNDLE_ID_RE.test(c.slice(BUNDLE_QR_PREFIX.length));
+}
+/** 接受 B001 或 SPA-SET-B001 */
+function bundleId_(v) {
+  let s = String(v == null ? '' : v).trim().toUpperCase().replace(/\s+/g, '');
+  if (s.indexOf(BUNDLE_QR_PREFIX) === 0) s = s.slice(BUNDLE_QR_PREFIX.length);
+  if (!BUNDLE_ID_RE.test(s)) throw new AppError('INVALID_BUNDLE', '不是本系統的商品組合 QR Code');
+  return s;
+}
+function bundleRows_(quiet) {
+  if (!hasSheet_(SH.BUNDLES)) {
+    if (quiet) return [];
+    throw new AppError('SETUP_REQUIRED', '尚未建立「商品組合」工作表，請在 Apps Script 執行一次 setup');
+  }
+  return rows_(table_(SH.BUNDLES)).filter(r => String(r['組合ID']).trim());
+}
+function bundleRow_(v) {
+  const id = bundleId_(v);
+  const r = bundleRows_().find(b => String(b['組合ID']).trim().toUpperCase() === id);
+  if (!r) throw new AppError('BUNDLE_NOT_FOUND', '找不到商品組合：' + id);
+  return r;
+}
+/** 組合ID → [{ productId, quantity, order, _row }]（依排序） */
+function bundleItemsMap_() {
+  const m = {};
+  if (!hasSheet_(SH.BUNDLE_ITEMS)) return m;
+  rows_(table_(SH.BUNDLE_ITEMS)).forEach(r => {
+    const id = String(r['組合ID']).trim().toUpperCase();
+    const pid = String(r['商品ID']).trim();
+    if (!id || !pid) return;
+    (m[id] || (m[id] = [])).push({ productId: pid, quantity: Number(r['數量']) || 0, order: Number(r['排序']) || 0, _row: r._row });
+  });
+  Object.keys(m).forEach(k => m[k].sort((a, b) => a.order - b.order));
+  return m;
+}
+/** 共用資料：商品對照、庫存、盤點鎖 */
+function bundleCtx_() {
+  const prod = {};
+  rows_(table_(SH.PRODUCTS)).forEach(p => { const id = String(p['商品ID']).trim(); if (id) prod[id.toUpperCase()] = p; });
+  const now = new Date();
+  const locked = {};
+  rows_(table_(SH.SESSIONS)).forEach(s => {
+    if (s['狀態'] === '盤點中' && s['到期時間'] instanceof Date && s['到期時間'] >= now) locked[s['商品ID']] = s['盤點人'];
+  });
+  return { prod: prod, sums: stockSums_(), locked: locked, items: bundleItemsMap_() };
+}
+function bundleItemView_(it, ctx) {
+  const p = ctx.prod[String(it.productId).toUpperCase()];
+  if (!p) return { productId: it.productId, name: '（找不到商品）', unit: '', quantity: it.quantity, stock: 0, active: false, missing: true, qrCode: '' };
+  const stock = (Number(p['期初庫存']) || 0) + (ctx.sums[p['商品ID']] || 0);
+  return {
+    productId: p['商品ID'], qrCode: String(p['QR編碼'] || ''), name: p['商品名稱'], unit: p['庫存單位'], spec: p['規格/容量'],
+    quantity: it.quantity, stock: stock, active: p['啟用狀態'] === '是', lockedBy: ctx.locked[p['商品ID']] || null,
+  };
+}
+function bundleView_(r, ctx, full) {
+  const id = String(r['組合ID']).trim().toUpperCase();
+  const items = (ctx.items[id] || []).map(it => bundleItemView_(it, ctx));
+  const problems = items.filter(i => i.missing || !i.active).length;
+  const short = items.filter(i => !i.missing && i.active && i.stock < i.quantity).length;
+  const v = {
+    bundleId: id, name: String(r['組合名稱'] || ''), qrCode: BUNDLE_QR_PREFIX + id, active: r['啟用狀態'] !== '否',
+    itemCount: items.length, summary: items.map(i => i.name + '×' + i.quantity).join('、'),
+    problems: problems, short: short, qrSaved: !!r['QR圖片'],
+  };
+  if (full) Object.assign(v, {
+    items: items, note: String(r['備註'] || '').replace(/^'/, ''), qrFileName: String(r['QR圖檔名稱'] || ''),
+    createdBy: String(r['建立人'] || ''), createdAt: fmt_(r['建立時間']),
+    updatedBy: String(r['修改人'] || ''), updatedAt: fmt_(r['修改時間']),
+  });
+  return v;
+}
+
+function bundleList_(req) {
+  const q = String(req.q == null ? '' : req.q).trim().slice(0, 50);
+  const status = ['all', 'disabled'].indexOf(req.status) >= 0 ? req.status : 'active';
+  const ctx = bundleCtx_();
+  let test = () => true;
+  if (q) {
+    const code = q.toUpperCase().replace(/\s+/g, '').replace(/^SPA-SET-/, '');
+    const like = likeTester_(q);
+    test = r => {
+      const id = String(r['組合ID']).trim().toUpperCase();
+      if (like(r['組合名稱']) || id.indexOf(code) >= 0) return true;
+      return (ctx.items[id] || []).some(it => {
+        const p = ctx.prod[String(it.productId).toUpperCase()];
+        return String(it.productId).toUpperCase().indexOf(code) >= 0 || (p && like(p['商品名稱']));
+      });
+    };
+  }
+  const all = bundleRows_(true).filter(r => {
+    const active = r['啟用狀態'] !== '否';
+    if (status === 'active' && !active) return false;
+    if (status === 'disabled' && active) return false;
+    return test(r);
+  });
+  all.sort((a, b) => String(a['組合ID']).localeCompare(String(b['組合ID'])));
+  return { total: all.length, truncated: all.length > 200, items: all.slice(0, 200).map(r => bundleView_(r, ctx, false)) };
+}
+
+function bundleDetail_(req) {
+  const r = bundleRow_(req.bundleId || req.qrCode);
+  return bundleView_(r, bundleCtx_(), true);
+}
+
+/** 銷貨掃組合 QR：回傳組合內商品與即時庫存；停用的組合不能用 */
+function bundleLookup_(req) {
+  const r = bundleRow_(req.qrCode || req.bundleId);
+  if (r['啟用狀態'] === '否') throw new AppError('BUNDLE_DISABLED', '商品組合已停用：' + r['組合名稱']);
+  const v = bundleView_(r, bundleCtx_(), true);
+  if (!v.items.length) throw new AppError('BUNDLE_EMPTY', '這個組合沒有商品：' + v.name);
+  return v;
+}
+
+/** 銷貨紀錄的「組合」欄：B001 組合名稱（停用的組合也記錄，因為可能是停用前掃的） */
+function bundleTag_(v) {
+  const r = bundleRow_(v);
+  return String(r['組合ID']).trim().toUpperCase() + ' ' + String(r['組合名稱'] || '').replace(/^'/, '');
+}
+
+function bundleName_(v) {
+  const s = String(v == null ? '' : v).replace(/[\u0000-\u001f\u007f\u200b-\u200f\u2028-\u202e\u2066-\u2069]/g, '').replace(/\s+/g, ' ').trim();
+  if (!s) throw new AppError('INVALID_INPUT', '請輸入組合名稱');
+  if (s.length > BUNDLE_NAME_MAX) throw new AppError('INVALID_INPUT', '組合名稱最多 ' + BUNDLE_NAME_MAX + ' 字');
+  return s;
+}
+
+/** 檢查組合內容：1～20 種商品、不可重複、商品須存在且啟用、數量 1～99 */
+function bundleItems_(raw) {
+  if (!Array.isArray(raw) || !raw.length) throw new AppError('INVALID_INPUT', '請至少加入一個商品');
+  if (raw.length > BUNDLE_ITEMS_MAX) throw new AppError('INVALID_INPUT', '一個組合最多 ' + BUNDLE_ITEMS_MAX + ' 種商品');
+  const seen = {};
+  return raw.map(it => {
+    if (!it || typeof it !== 'object') throw new AppError('INVALID_INPUT', '商品資料格式錯誤');
+    const p = findProduct_({ productId: it.productId });
+    const id = String(p['商品ID']).trim();
+    if (p['啟用狀態'] !== '是') throw new AppError('PRODUCT_DISABLED', '商品已停用，不能加入組合：' + p['商品名稱']);
+    if (seen[id.toUpperCase()]) throw new AppError('INVALID_INPUT', '商品重複：' + p['商品名稱'] + '（請改數量）');
+    seen[id.toUpperCase()] = 1;
+    const qty = intIn_(it.quantity, 1, BUNDLE_ITEM_QTY_MAX, p['商品名稱'] + ' 的數量');
+    return { productId: id, name: String(p['商品名稱']), quantity: qty };
+  });
+}
+function bundleSummary_(items) { return items.map(i => i.productId + ' ' + i.name + '×' + i.quantity).join('、').slice(0, 1000); }
+
+function checkDupBundleName_(req, name, exceptId) {
+  const dup = bundleRows_().find(r => String(r['組合名稱'] || '').replace(/^'/, '').toLowerCase() === name.toLowerCase() &&
+    String(r['組合ID']).trim().toUpperCase() !== exceptId);
+  if (dup && req.allowDuplicateName !== true) {
+    throw new AppError('DUPLICATE_NAME', '已經有同名的組合：' + String(dup['組合ID']).trim().toUpperCase() + ' ' + dup['組合名稱'],
+      { bundleId: String(dup['組合ID']).trim().toUpperCase() });
+  }
+}
+
+/** 寫入組合明細：沿用原本的列，不夠就新增，多的清空 */
+function writeBundleItems_(id, items, oldRows) {
+  const t = table_(SH.BUNDLE_ITEMS);
+  const rows = (oldRows || []).map(o => o._row).sort((a, b) => a - b);
+  if (items.length > rows.length) { // 先用之前清空的列，避免明細表一直變長
+    const last = lastRowOf_(t);
+    if (last >= 2) {
+      const ids = t.sh.getRange(2, 1, last - 1, 2).getValues();
+      for (let i = 0; i < ids.length && rows.length < items.length; i++) {
+        if (String(ids[i][0]).trim() === '' && String(ids[i][1]).trim() === '' && rows.indexOf(i + 2) < 0) rows.push(i + 2);
+      }
+    }
+  }
+  items.forEach((it, i) => {
+    const obj = { '組合ID': id, '商品ID': it.productId, '數量': it.quantity, '排序': i + 1 };
+    if (i < rows.length) update_(t, rows[i], obj); else append_(t, obj);
+  });
+  for (let i = items.length; i < rows.length; i++) update_(t, rows[i], { '組合ID': '', '商品ID': '', '數量': '', '排序': '' });
+}
+
+function bundleCreate_(req, user) {
+  const name = bundleName_(req.name);
+  const items = bundleItems_(req.items);
+  const active = req.active !== false;
+  const note = str_(req.note, 200);
+  checkDupBundleName_(req, name, '');
+  const t = table_(SH.BUNDLES);
+  table_(SH.BUNDLE_ITEMS); // 確認工作表存在
+  let max = 0;
+  bundleRows_().forEach(r => { const m = String(r['組合ID']).trim().toUpperCase().match(/^B(\d+)$/); if (m) max = Math.max(max, Number(m[1])); });
+  const id = 'B' + String(max + 1).padStart(3, '0');
+  const now = new Date();
+  const row = append_(t, {
+    '組合ID': id, '組合名稱': name, 'QR編碼': BUNDLE_QR_PREFIX + id, '商品內容': bundleSummary_(items),
+    'QR圖片': '', 'QR圖檔名稱': '', '啟用狀態': active ? '是' : '否', '備註': note,
+    '建立人': user.name, '建立時間': now,
+  });
+  writeBundleItems_(id, items, []);
+  AFTER_LOCK_.push(result => {
+    const url = saveQr_('bundle', id, name, row, false);
+    if (url && result) result.qrSaved = true;
+  });
+  return { bundleId: id, name: name, qrCode: BUNDLE_QR_PREFIX + id, active: active, itemCount: items.length, qrSaved: false, createdAt: fmt_(now) };
+}
+
+function bundleUpdate_(req, user) {
+  const r = bundleRow_(req.bundleId);
+  const id = String(r['組合ID']).trim().toUpperCase();
+  const t = table_(SH.BUNDLES);
+  const patch = {};
+  const changes = [];
+  let newName = String(r['組合名稱'] || '').replace(/^'/, '');
+  if (req.name !== undefined) {
+    const n = bundleName_(req.name);
+    if (n !== newName) { checkDupBundleName_(req, n, id); patch['組合名稱'] = n; changes.push('名稱'); newName = n; }
+  }
+  let items = null;
+  if (req.items !== undefined) {
+    items = bundleItems_(req.items);
+    const old = bundleItemsMap_()[id] || [];
+    const same = old.length === items.length && old.every((o, i) => String(o.productId).toUpperCase() === items[i].productId.toUpperCase() && o.quantity === items[i].quantity);
+    if (!same) { writeBundleItems_(id, items, old); patch['商品內容'] = bundleSummary_(items); changes.push('商品'); }
+  }
+  if (req.active !== undefined) {
+    const a = req.active === true ? '是' : req.active === false ? '否' : null;
+    if (!a) throw new AppError('BAD_REQUEST', '啟用狀態格式錯誤');
+    if (a !== (r['啟用狀態'] === '否' ? '否' : '是')) { patch['啟用狀態'] = a; changes.push(a === '是' ? '啟用' : '停用'); }
+  }
+  if (req.note !== undefined) {
+    const n = str_(req.note, 200);
+    if (n !== String(r['備註'] || '').replace(/^'/, '')) { patch['備註'] = n; changes.push('備註'); }
+  }
+  if (r['QR編碼'] !== BUNDLE_QR_PREFIX + id) patch['QR編碼'] = BUNDLE_QR_PREFIX + id;
+  if (!changes.length && !patch['QR編碼']) return { bundleId: id, name: newName, changed: [] };
+  patch['修改人'] = user.name;
+  patch['修改時間'] = new Date();
+  update_(t, r._row, patch);
+  const url = String(r['QR圖片'] || '');
+  if (patch['組合名稱'] && url) AFTER_LOCK_.push(() => renameQrAndRecord_('bundle', id, r._row, url, id + ' ' + newName));
+  if (!url) AFTER_LOCK_.push(result => { if (saveQr_('bundle', id, newName, r._row, false) && result) result.qrSaved = true; });
+  return { bundleId: id, name: newName, changed: changes, qrSaved: !!url };
+}
+
+/** 組合：補上 QR編碼 */
+function fillBundleCodes_() {
+  if (!hasSheet_(SH.BUNDLES)) return;
+  const t = table_(SH.BUNDLES);
+  rows_(t).forEach(b => {
+    const id = String(b['組合ID']).trim().toUpperCase();
+    if (BUNDLE_ID_RE.test(id) && b['QR編碼'] !== BUNDLE_QR_PREFIX + id) update_(t, b._row, { 'QR編碼': BUNDLE_QR_PREFIX + id, 'QR圖片': '' });
+  });
+}
+
 // ───────────────────────────── 安裝與檢查 ─────────────────────────────
 
 /** 第一次部署前在編輯器手動執行一次：建立「請求紀錄」頁籤並檢查所有欄位 */
@@ -1805,6 +2106,12 @@ function setup() {
     sh.getRange('E:E').setNumberFormat('yyyy-mm-dd hh:mm:ss');
     sh.hideSheet();
   }
+  [SH.BUNDLES, SH.BUNDLE_ITEMS].forEach(name => {
+    if (ss.getSheetByName(name)) return;
+    const sh = ss.insertSheet(name);
+    sh.getRange(1, 1, 1, REQUIRED_HEADERS[name].length).setValues([REQUIRED_HEADERS[name]]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+  });
   const problems = [];
   Object.keys(REQUIRED_HEADERS).forEach(name => {
     const sh = ss.getSheetByName(name);

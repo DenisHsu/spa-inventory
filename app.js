@@ -113,10 +113,14 @@ const PRODUCT_CODE_RE = /^[A-Z0-9][A-Z0-9+\-_.]{0,39}$/;   // AE-01、AC-20B、B
 const CUSTOMER_ID_RE = /^[A-Z0-9_-]{1,30}$/;
 const CUSTOMER_QR_PREFIX = 'SPA-CUS-';
 const isCustomerQr = raw => String(raw || '').trim().toUpperCase().indexOf(CUSTOMER_QR_PREFIX) === 0;
+const BUNDLE_QR_PREFIX = 'SPA-SET-';
+const BUNDLE_ID_RE = /^B\d{3,6}$/;
+/** 商品組合 QR：SPA-SET-B001 */
+const isBundleQr = raw => { const s = String(raw || '').trim().toUpperCase().replace(/\s+/g, ''); return s.indexOf(BUNDLE_QR_PREFIX) === 0 && BUNDLE_ID_RE.test(s.slice(BUNDLE_QR_PREFIX.length)); };
 /** 接受商品 QR 內容或手動輸入：SPA-AE-01 / AE-01 / ae-01；客戶 QR 不算 */
 function normalize(raw) {
   let s = String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
-  if (s.indexOf(CUSTOMER_QR_PREFIX) === 0) return null;
+  if (s.indexOf(CUSTOMER_QR_PREFIX) === 0 || isBundleQr(s)) return null;
   if (s.indexOf('SPA-') === 0) s = s.slice(4);
   if (!PRODUCT_CODE_RE.test(s)) return null;
   const p = S.byId[s];
@@ -134,6 +138,7 @@ function parseCustomer(raw) {
   let c = String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
   if (!c) return { error: '請輸入或掃描客戶編號' };
   if (c.indexOf(CUSTOMER_QR_PREFIX) === 0) c = c.slice(CUSTOMER_QR_PREFIX.length);
+  else if (isBundleQr(c)) return { error: '這是商品組合的 QR Code，請先掃描客戶的 QR Code' };
   else if (c.indexOf('SPA-') === 0) return { error: '這是商品的 QR Code，請掃描客戶的 QR Code' };
   else if (/^HTTPS?:/.test(c)) return { error: '不是本系統的客戶 QR Code' };
   return CUSTOMER_ID_RE.test(c) ? { id: c } : { error: '客戶編號只能包含英文、數字、- 或 _，最多 30 字' };
@@ -144,6 +149,7 @@ function resolveScan(raw) {
   if (!id) {
     feedback(false);
     if (isCustomerQr(raw)) flash('err', '掃到客戶 QR Code', '這裡要掃商品的 QR Code', 2200);
+    else if (isBundleQr(raw)) flash('err', '掃到商品組合 QR Code', '組合 QR Code 只能在「銷貨」使用', 2400);
     else flash('err', '無法辨識', '不是本系統的商品 QR Code，或商品ID格式不正確（例如 AE-01）', 2200);
   }
   return id;
@@ -192,18 +198,19 @@ function openScanner({ title, continuous, onCode, placeholder }) {
     const finish = v => { if (done) return; done = true; clearTimeout(idle); onDecode = null; pauseCamera(); $('scanner').style.display = 'none'; resolve(v); };
     const show = r => {
       if (!r) return;
-      $('scanLast').textContent = (r.ok ? '' : '✗ ') + r.msg;
-      flash(r.ok ? 'ok' : 'err', r.ok ? '✓ 已刷' : '無法辨識', r.msg);
+      $('scanLast').textContent = (r.ok ? (r.caution ? '⚠ ' : '') : '✗ ') + r.msg;
+      flash(r.ok ? (r.caution ? 'warn' : 'ok') : 'err', r.ok ? (r.caution ? '⚠ 已加入，請注意' : '✓ 已刷') : '無法加入', r.msg, r.caution ? 3200 : undefined);
     };
+    const handle = v => Promise.resolve(onCode(v)).then(show, () => show({ ok: false, msg: '處理失敗，請再試一次' }));
     onDecode = text => {
       const key = String(text).trim().toUpperCase();
       if (!cooled(key)) return; // 同一個 QR 一直在鏡頭前，3 秒內不重複計算
       $('scanMsg').textContent = ''; armIdle();
-      if (continuous) show(onCode(text)); else finish(text);
+      if (continuous) handle(text); else finish(text);
     };
     $('scanClose').onclick = () => finish(null);
     $('scanManualBtn').onclick = () => { const v = $('scanManual').value.trim(); if (!v) return; $('scanManual').value = '';
-      if (continuous) show(onCode(v)); else finish(v); };
+      if (continuous) handle(v); else finish(v); };
     $('scanManual').onkeydown = e => { if (e.key === 'Enter') $('scanManualBtn').onclick(); };
     if (!hasCamera()) { $('scanMsg').textContent = '這台裝置無法開啟網頁相機，請手動輸入商品ID'; return; }
     startCamera().then(ok => { if (!ok) $('scanMsg').textContent = '無法開啟相機（請允許相機權限），或改用手動輸入'; else armIdle(); });
@@ -238,10 +245,10 @@ async function scanContinuous(title, onCode) {
     const key = String(r.value).trim().toUpperCase();
     let res;
     if (!cooled(key)) res = { ok: false, warn: true, msg: '剛刷過這個商品，3 秒內不重複計算' };
-    else res = onCode(r.value);
+    else res = await Promise.resolve(onCode(r.value)).catch(() => ({ ok: false, msg: '處理失敗，請再試一次' }));
     $('flashStop').style.display = 'inline-block';
-    flash(res.ok ? 'ok' : res.warn ? 'warn' : 'err', res.ok ? '✓ 已刷' : res.warn ? '已略過' : '無法辨識', res.msg, 0);
-    await sleep(res.ok ? 1000 : 1800);
+    flash(res.ok ? (res.caution ? 'warn' : 'ok') : res.warn ? 'warn' : 'err', res.ok ? (res.caution ? '⚠ 已加入，請注意' : '✓ 已刷') : res.warn ? '已略過' : '無法加入', res.msg, 0);
+    await sleep(res.ok ? (res.caution ? 2600 : 1000) : 1800);
     if (stop) break;
     hideFlash();
   }
@@ -268,7 +275,7 @@ async function pump() {
       const q = S.queue.find(x => x.status === 'pending' && (!x.nextAt || x.nextAt <= Date.now()));
       if (!q) break;
       q.status = 'sending'; q.tries++; renderQueueAreas();
-      const r = await api(q.kind, { qrCode: q.qrCode || qrFor(q.productId), quantity: q.quantity, note: q.note || '', customerId: q.customerId || '' }, { requestId: q.requestId, retries: 1 });
+      const r = await api(q.kind, { qrCode: q.qrCode || qrFor(q.productId), quantity: q.quantity, note: q.note || '', customerId: q.customerId || '', bundleId: q.bundleId || '' }, { requestId: q.requestId, retries: 1 });
       if (r.ok) {
         q.status = 'ok'; q.result = r.data;
         if (r.data && r.data.stockAfter != null) patchLocal(q.productId, { stock: r.data.stockAfter });
@@ -348,9 +355,19 @@ document.addEventListener('click', e => {
   else if (a === 'ptab') { PROD.tab = arg; viewProd(); }
   else if (a === 'pdetail') { if (PROD.tab !== 'list' || !$('ppane')) { PROD.tab = 'list'; viewProd(); } prodDetail(arg); }
   else if (a === 'pedit') prodEdit();
+  else if (a === 'bdetail') { if (PROD.tab !== 'bundle' || !$('ppane')) { PROD.tab = 'bundle'; viewProd(); } bundleDetail(arg); }
+  else if (a === 'bedit') { if (BUN.current) bundleForm(BUN.current); }
+  else if (a === 'bnew') bundleForm(null);
+  else if (a === 'bdl') { const b = BUN.current; if (b) downloadLabel(b.qrCode, b.bundleId, '🎁 ' + b.name, b.itemCount + ' 種商品'); }
+  else if (a === 'bpick') { draftAdd(arg, true); }
+  else if (a === 'bqty') { const [i, d] = arg.split(':').map(Number); draftQty(i, d); }
+  else if (a === 'bdel') { BUN.draft.splice(Number(arg), 1); renderDraft(); }
   else if (a === 'qty') { const [i, d] = arg.split(':').map(Number); cartQty(i, d); }
 });
-document.addEventListener('change', e => { const el = e.target.closest('[data-cart]'); if (el) cartSet(Number(el.dataset.cart), el.value); });
+document.addEventListener('change', e => {
+  const el = e.target.closest('[data-cart]'); if (el) return cartSet(Number(el.dataset.cart), el.value);
+  const d = e.target.closest('[data-bdraft]'); if (d) draftSet(Number(d.dataset.bdraft), d.value);
+});
 
 // ─────────────── 路由 ───────────────
 const TITLES = { home: '芙洛雅 進銷存', sale: '銷貨', purchase: '進貨', stocktake: '盤點', stock: '查庫存', prod: '商品管理', cust: '客戶管理' };
@@ -397,7 +414,11 @@ function viewSale() {
     '<div class="card"><h3>送出紀錄</h3><div id="queueList">' + queueHtml() + '</div></div>');
   renderCustomer(); renderCart();
   $('scanBtn').onclick = () => { if (!needCustomer()) scanContinuous('銷貨：' + S.customer + (S.customerName ? ' ' + S.customerName : ''), addToCart).then(renderCart); };
-  $('addBtn').onclick = () => { if (needCustomer()) return; const v = $('manual').value; if (!v.trim()) return; $('manual').value = ''; const r = addToCart(v); toast((r.ok ? '✓ 已加入 ' : '') + r.msg, r.ok ? 'ok' : 'err'); renderCart(); };
+  $('addBtn').onclick = async () => {
+    if (needCustomer()) return; const v = $('manual').value; if (!v.trim()) return; $('manual').value = '';
+    const r = await addToCart(v);
+    toast((r.ok ? (r.caution ? '⚠ ' : '✓ 已加入 ') : '') + r.msg, r.ok ? (r.caution ? 'warn' : 'ok') : 'err', r.caution ? 5000 : 2600); renderCart();
+  };
   $('manual').onkeydown = e => { if (e.key === 'Enter') $('addBtn').onclick(); };
   $('clearBtn').onclick = () => { S.cart = []; renderCart(); };
   $('submitBtn').onclick = submitCart;
@@ -441,26 +462,64 @@ async function setCustomer(raw) {
   feedback(true); flash('ok', '✓ 客戶 ' + S.customer, S.customerName, 1200);
   renderCustomer(); renderCart();
 }
+/** 購物車內同一商品的總數（一般刷入與組合帶入分開列，但庫存要合計） */
+const cartTotal = id => S.cart.filter(l => l.productId === id).reduce((n, l) => n + l.quantity, 0);
+function cartAdd(id, info, qty, bundle) {
+  const bid = bundle ? bundle.id : '';
+  const line = S.cart.find(l => l.productId === id && (l.bundleId || '') === bid);
+  if (line) line.quantity = Math.min(line.quantity + qty, 9999);
+  else S.cart.push({ productId: id, name: info.name, unit: info.unit, qrCode: info.qrCode || '', quantity: qty, bundleId: bid, bundleName: bundle ? bundle.name : '' });
+}
+/**
+ * 刷商品或組合：庫存 ≤ 0 不能加入；加入後超過庫存會提醒（送出時後端仍會擋超賣）。
+ * 回傳 { ok, caution, msg }；組合要向伺服器查詢，所以回傳 Promise。
+ */
 function addToCart(raw) {
   if (!S.customer) { feedback(false); return { ok: false, msg: '請先選定客戶' }; }
+  if (isBundleQr(raw)) return addBundle(raw);
   const id = normalize(raw);
   if (!id) { feedback(false); return { ok: false, msg: isCustomerQr(raw) ? '這是客戶的 QR Code，請掃商品' : '不是本系統的商品 QR Code' + (String(raw).length < 40 ? '（' + raw + '）' : '') }; }
   const p = localProduct(id);
   if (!p) { feedback(false); return { ok: false, msg: '找不到商品 ' + id + '（新商品請回首頁重新整理）' }; }
-  const line = S.cart.find(l => l.productId === id);
-  if (line) line.quantity++; else S.cart.push({ productId: id, name: p.name, unit: p.unit, quantity: 1 });
+  const stock = p.stock == null ? null : Number(p.stock);
+  if (stock != null && stock <= 0) { feedback(false); return { ok: false, msg: p.name + ' 目前庫存 ' + stock + '，不能銷售' }; }
+  cartAdd(id, p, 1, null);
   feedback(true); renderCart();
-  const q = (line || S.cart[S.cart.length - 1]).quantity;
-  return { ok: true, msg: p.name + ' × ' + q + (p.lockedBy ? '（注意：' + p.lockedBy + ' 盤點中）' : '') };
+  const total = cartTotal(id);
+  const over = stock != null && total > stock;
+  return { ok: true, caution: over, msg: p.name + ' × ' + total + (over ? '（庫存只剩 ' + stock + ' ' + (p.unit || '') + '，送出會失敗）' : '') + (p.lockedBy ? '（注意：' + p.lockedBy + ' 盤點中）' : '') };
+}
+/** 掃到組合 QR：向伺服器取得組合內容與即時庫存，依數量帶入本次銷貨 */
+async function addBundle(raw) {
+  const r = await api('bundleLookup', { qrCode: String(raw).trim().toUpperCase().replace(/\s+/g, '') });
+  if (!r.ok) { feedback(false); return { ok: false, msg: errText(r) }; }
+  const b = r.data, added = [], skipped = [], short = [];
+  (b.items || []).forEach(it => {
+    const id = String(it.productId).toUpperCase();
+    if (!it.missing) patchLocal(id, { stock: it.stock });
+    if (it.missing || !it.active) { skipped.push(it.name + '（已停用）'); return; }
+    if (Number(it.stock) <= 0) { skipped.push(it.name + '（庫存 ' + it.stock + '）'); return; }
+    cartAdd(id, it, it.quantity, { id: b.bundleId, name: b.name });
+    added.push(it);
+    if (cartTotal(id) > Number(it.stock)) short.push(it.name + '（只剩 ' + it.stock + ' ' + (it.unit || '') + '）');
+  });
+  renderCart();
+  if (!added.length) { feedback(false); return { ok: false, msg: '組合「' + b.name + '」的商品都不能銷售：' + skipped.join('、') }; }
+  feedback(true);
+  return { ok: true, caution: !!(skipped.length || short.length),
+    msg: '已帶入組合「' + b.name + '」：' + added.length + ' 項' + (skipped.length ? '；不能銷售未帶入：' + skipped.join('、') : '') + (short.length ? '；庫存不足：' + short.join('、') : '') };
 }
 function renderCart() {
   const el = $('cart'); if (!el) return;
   if (!S.cart.length) { el.innerHTML = '<div class="muted">掃描或輸入商品後會出現在這裡</div>'; $('submitBtn').disabled = true; $('submitBtn').textContent = '確認銷貨'; return; }
   el.innerHTML = S.cart.map((l, i) => {
     const p = localProduct(l.productId) || {};
-    const short = p.stock != null && l.quantity > p.stock;
-    return '<div class="line"><div class="row"><div class="grow"><b>' + h(l.name) + '</b><div class="muted">' + h(l.productId) +
-      ' · 庫存 ' + h(p.stock) + ' ' + h(l.unit) + '</div>' + (short ? '<div style="color:var(--err);font-size:14px">超過目前庫存</div>' : '') +
+    const st = p.stock == null ? null : Number(p.stock);
+    const none = st != null && st <= 0;
+    const short = !none && st != null && cartTotal(l.productId) > st;
+    return '<div class="line"><div class="row"><div class="grow"><b>' + h(l.name) + '</b>' + (l.bundleId ? ' <span class="badge b-ok">🎁 ' + h(l.bundleName) + '</span>' : '') +
+      '<div class="muted">' + h(l.productId) + ' · 庫存 ' + h(p.stock) + ' ' + h(l.unit) + '</div>' +
+      (none ? '<div style="color:var(--err);font-size:14px">庫存 ' + h(st) + '，不能銷售，請刪除</div>' : short ? '<div style="color:var(--err);font-size:14px">超過目前庫存（合計 ' + cartTotal(l.productId) + '）</div>' : '') +
       '</div><div class="qty"><button data-act="qty" data-arg="' + i + ':-1">−</button><input inputmode="numeric" value="' + l.quantity +
       '" data-cart="' + i + '"><button data-act="qty" data-arg="' + i + ':1">＋</button></div></div></div>';
   }).join('');
@@ -474,9 +533,11 @@ function submitCart() {
   inputs.forEach((el, i) => { const n = parseInt(el.value, 10); if (S.cart[i] && n >= 1) S.cart[i].quantity = Math.min(n, 9999); });
   if (!S.cart.length) return;
   if (needCustomer()) return;
+  const zero = S.cart.filter(l => { const p = localProduct(l.productId); return p && p.stock != null && Number(p.stock) <= 0; });
+  if (zero.length) { feedback(false); return toast('庫存 0 的商品不能銷售：' + zero.map(l => l.name).join('、') + '，請先刪除', 'err', 4500); }
   const noteEl = $('saleNote');
   const note = noteEl ? noteEl.value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 100) : '';
-  S.cart.forEach(l => enqueue({ kind: 'sale', customerId: S.customer, customerName: S.customerName, productId: l.productId, qrCode: qrFor(l.productId), name: l.name, quantity: l.quantity, note }));
+  S.cart.forEach(l => enqueue({ kind: 'sale', customerId: S.customer, customerName: S.customerName, productId: l.productId, qrCode: l.qrCode || qrFor(l.productId), name: l.name, quantity: l.quantity, note, bundleId: l.bundleId || '', bundleName: l.bundleName || '' }));
   if (noteEl) noteEl.value = '';
   toast('客戶 ' + S.customer + ' ' + S.customerName + '：已送出 ' + S.cart.length + ' 項，背景處理中', 'ok');
   S.cart = []; S.customer = ''; S.customerName = ''; // 一位客戶結帳完就清空，避免下一位記錯人
@@ -624,7 +685,7 @@ function stockCard(d, cached) {
   html += '</div>';
   if (d.recent) {
     html += '<div class="card"><h3>最近異動</h3>' + (d.recent.length ? d.recent.map(t => '<div class="line"><div class="row"><div class="grow"><b>' + h(t.type) + '</b> ' +
-      (t.change > 0 ? '+' : '') + h(t.change) + '<div class="muted">' + h(t.time) + ' · ' + h(t.by) + '</div>' + (t.note ? '<div class="muted">📝 ' + h(t.note) + '</div>' : '') + '</div>' +
+      (t.change > 0 ? '+' : '') + h(t.change) + '<div class="muted">' + h(t.time) + ' · ' + h(t.by) + '</div>' + (t.bundle ? '<div class="muted">🎁 ' + h(t.bundle) + '</div>' : '') + (t.note ? '<div class="muted">📝 ' + h(t.note) + '</div>' : '') + '</div>' +
       (t.status === '已沖銷' ? '<span class="badge b-err">已沖銷</span>' : '') + '</div></div>').join('') : '<div class="muted">沒有異動</div>') + '</div>';
   }
   if (!cached && d.productId) html += '<div class="card" id="pqrBox"><button class="btn secondary" data-act="pqr" style="margin-top:0">🏷️ QR Code 標籤（遺失可重新下載／產生）</button></div>';
@@ -644,8 +705,9 @@ function productQrBox() {
 const regenLabel = saved => saved ? '🔄 重新產生並存到雲端硬碟' : '💾 存到雲端硬碟';
 const regenBtn = (kind, saved) => '<button class="btn secondary" data-act="regen" data-arg="' + kind + '" data-saved="' + (saved ? 1 : 0) + '">' + regenLabel(saved) + '</button>';
 /** 一鍵把「QR圖片」空白的商品／客戶 QR 存到雲端硬碟（後端每次約 15 秒，自動接著做直到完成） */
-const bulkQrCard = kind => '<div class="card"><h3>' + (kind === 'product' ? '商品' : '客戶') + ' QR Code 雲端存檔</h3>' +
-  '<div class="muted">把還沒存檔的 QR Code 全部存到雲端硬碟「' + (kind === 'product' ? '商品QRCode' : '客戶QRCode') + '」資料夾</div>' +
+const QR_KIND_LABEL = { product: ['商品', '商品QRCode'], customer: ['客戶', '客戶QRCode'], bundle: ['商品組合', '組合QRCode'] };
+const bulkQrCard = kind => '<div class="card"><h3>' + QR_KIND_LABEL[kind][0] + ' QR Code 雲端存檔</h3>' +
+  '<div class="muted">把還沒存檔的 QR Code 全部存到雲端硬碟「' + QR_KIND_LABEL[kind][1] + '」資料夾</div>' +
   '<button class="btn secondary" data-act="bulkqr" data-arg="' + kind + '">💾 存檔缺少的 QR Code</button><div id="bulkRes"></div></div>';
 async function bulkQr(kind) {
   const btn = document.querySelector('[data-act=bulkqr]'), out = $('bulkRes');
@@ -669,8 +731,8 @@ const qrSavedLine = (saved, canSave) => '<div class="kv" style="margin-top:8px;t
   (saved ? '✓ 已存檔' : '<span style="color:var(--warn)">尚未存檔（系統會自動補上' + (canSave ? '，也可以按下方「存到雲端硬碟」' : '') + '）</span>') + '</div></div>';
 /** 重新產生 QR 圖檔：存一份新的 PNG 到雲端硬碟，舊檔移到垃圾桶；QR 內容不變 */
 async function regenQr(kind) {
-  const d = kind === 'product' ? S.curProduct : CUST.current; if (!d) return;
-  const id = kind === 'product' ? (d.qrCode || d.productId) : d.customerId; // 商品用 QR編碼（舊資料的商品ID 可能不是標準格式）
+  const d = kind === 'product' ? S.curProduct : kind === 'bundle' ? BUN.current : CUST.current; if (!d) return;
+  const id = kind === 'product' ? (d.qrCode || d.productId) : kind === 'bundle' ? d.bundleId : d.customerId; // 商品用 QR編碼（舊資料的商品ID 可能不是標準格式）
   const btn = document.querySelector('[data-act=regen]'); if (btn) { btn.disabled = true; btn.textContent = '產生中…'; }
   const r = await api('regenerateQr', { kind, id }, { requestId: uid() });
   if (btn) { btn.disabled = false; btn.textContent = regenLabel(true); }
@@ -715,6 +777,7 @@ function custList() {
     CUST.q = $('cq').value.trim(); CUST.status = $('cst').value;
     $('cres').innerHTML = '<div class="card center"><div class="spinner"></div></div>';
     const r = await api('customerList', { q: CUST.q, status: CUST.status });
+    if (!$('cres')) return; // 載入期間已離開此頁
     if (!r.ok) { $('cres').innerHTML = '<div class="alert err">' + h(errText(r)) + '</div>'; return; }
     const d = r.data;
     if (!d.items.length) { $('cres').innerHTML = '<div class="card center muted">' + (CUST.q ? '找不到符合「' + h(CUST.q) + '」的客戶' : '還沒有客戶資料') + '</div>'; return; }
@@ -741,6 +804,7 @@ function custList() {
 async function custDetail(id) {
   cpane('<div class="card center"><div class="spinner"></div></div>');
   const r = await api('customerGet', { customerId: id });
+  if (!$('cpane')) return; // 載入期間已離開此頁
   if (!r.ok) { cpane('<div class="alert err">' + h(errText(r)) + '</div><button class="btn secondary" data-act="ctab" data-arg="list">回客戶列表</button>'); return; }
   const c = CUST.current = r.data;
   cpane('<div class="card"><div class="row"><div class="grow"><div style="font-size:22px;font-weight:800">' + h(c.name) + '</div>' +
@@ -861,7 +925,7 @@ function custHistory(prefill) {
         '<div class="muted">' + h(p.productId) + ' · 最後購買 ' + h(p.lastPurchased) + '</div></div>' +
         '<div style="text-align:right"><b style="font-size:20px">' + h(p.quantity) + '</b><div class="muted">' + h(p.times) + ' 次</div></div></div></div>').join('') + '</div>' +
       '<div class="card"><h3>最近購買明細</h3>' + d.recent.map(l => '<div class="line"><div class="row"><div class="grow">' + h(l.name) + ' × ' + h(l.quantity) +
-        '<div class="muted">' + h(l.time) + ' · ' + h(l.by) + '</div>' + (l.note ? '<div class="muted">📝 ' + h(l.note) + '</div>' : '') + '</div></div></div>').join('') + '</div>';
+        '<div class="muted">' + h(l.time) + ' · ' + h(l.by) + '</div>' + (l.bundle ? '<div class="muted">🎁 ' + h(l.bundle) + '</div>' : '') + (l.note ? '<div class="muted">📝 ' + h(l.note) + '</div>' : '') + '</div></div></div>').join('') + '</div>';
   };
   $('hgo').onclick = () => q();
   $('cid').onkeydown = e => { if (e.key === 'Enter') q(); };
@@ -877,10 +941,10 @@ const levelBadge = l => '<span class="badge ' + (l === '缺貨' ? 'b-err' : l ==
 function viewProd(tab) {
   if (tab) PROD.tab = tab;
   if (PROD.tab === 'new' && !can('新增商品')) PROD.tab = 'list';
-  const tabs = [['list', '商品列表'], can('新增商品') ? ['new', '新增商品'] : null].filter(Boolean);
+  const tabs = [['list', '商品列表'], can('新增商品') ? ['new', '新增商品'] : null, ['bundle', '商品組合']].filter(Boolean);
   V((tabs.length > 1 ? '<div class="tabs">' + tabs.map(t => '<button data-act="ptab" data-arg="' + t[0] + '"' + (PROD.tab === t[0] ? ' class="on"' : '') + '>' + t[1] + '</button>').join('') + '</div>' : '') +
     '<div id="ppane"></div>');
-  if (PROD.tab === 'new') viewNew(); else prodList();
+  if (PROD.tab === 'new') viewNew(); else if (PROD.tab === 'bundle') bundleList(); else prodList();
 }
 
 function prodList() {
@@ -896,6 +960,7 @@ function prodList() {
     PROD.q = $('pq').value.trim(); PROD.warehouse = $('pwh').value; PROD.category = $('pcat').value; PROD.status = $('pst').value;
     $('pres').innerHTML = '<div class="card center"><div class="spinner"></div></div>';
     const r = await api('productList', { q: PROD.q, warehouse: PROD.warehouse, category: PROD.category, status: PROD.status });
+    if (!$('pres')) return; // 載入期間已離開此頁
     if (!r.ok) { $('pres').innerHTML = '<div class="alert err">' + h(errText(r)) + '</div>'; return; }
     const d = r.data;
     S.warehouses = d.warehouses || S.warehouses;
@@ -925,6 +990,7 @@ function prodList() {
 async function prodDetail(code) {
   ppane('<div class="card center"><div class="spinner"></div></div>');
   const r = await api('productDetail', { qrCode: code });
+  if (!$('ppane')) return; // 載入期間已離開此頁
   if (!r.ok) { ppane('<div class="alert err">' + h(errText(r)) + '</div><button class="btn secondary" data-act="ptab" data-arg="list">回商品列表</button>'); return; }
   const d = PROD.current = S.curProduct = r.data;
   if (d.warehouses) S.warehouses = d.warehouses;
@@ -979,6 +1045,183 @@ function prodEdit() {
     toast(r.data.changed.length ? '✓ 已更新：' + r.data.changed.join('、') : '沒有變更', 'ok');
     prodDetail(d.qrCode);
   };
+}
+
+
+// ─────────────── 商品組合（列表、明細、新增／修改、QR Code） ───────────────
+const BUN = { q: '', status: 'active', current: null, draft: [] };
+const canBundle = () => can('商品組合管理');
+
+function bundleList() {
+  const opt = (v, label) => '<option value="' + v + '"' + (BUN.status === v ? ' selected' : '') + '>' + label + '</option>';
+  ppane('<div class="card"><div class="row"><input id="bq" class="grow" maxlength="50" placeholder="組合名稱、組合ID或商品，例如 舒眠、B001、AE-01" value="' + h(BUN.q) + '" enterkeyhint="search">' +
+    '<button class="btn small" id="bgo">搜尋</button></div>' +
+    '<div class="row" style="margin-top:10px"><select id="bst" class="grow">' + opt('active', '只看啟用') + opt('all', '全部組合') + opt('disabled', '只看停用') + '</select>' +
+    '<button class="btn small secondary" id="bscan">📷 掃 QR</button></div>' +
+    (canBundle() ? '<button class="btn" data-act="bnew">＋ 新增商品組合</button>' : '') + '</div><div id="bres"></div>' +
+    (canBundle() ? bulkQrCard('bundle') : ''));
+  const run = async () => {
+    BUN.q = $('bq').value.trim(); BUN.status = $('bst').value;
+    $('bres').innerHTML = '<div class="card center"><div class="spinner"></div></div>';
+    const r = await api('bundleList', { q: BUN.q, status: BUN.status });
+    if (!$('bres')) return; // 載入期間已離開此頁
+    if (!r.ok) { $('bres').innerHTML = '<div class="alert err">' + h(errText(r)) + '</div>'; return; }
+    const d = r.data;
+    if (!d.items.length) { $('bres').innerHTML = '<div class="card center muted">' + (BUN.q ? '找不到符合的組合' : '還沒有商品組合') + '</div>'; return; }
+    $('bres').innerHTML = '<div class="card"><div class="muted" style="margin-bottom:4px">共 ' + d.total + ' 組' + (d.truncated ? '（只顯示前 200 組）' : '') + '</div>' +
+      d.items.map(b => '<button class="cust-item' + (b.active ? '' : ' off') + '" data-act="bdetail" data-arg="' + h(b.bundleId) + '">' +
+        '<div class="grow" style="flex:1;min-width:0"><b>🎁 ' + h(b.name) + '</b>' + (b.active ? '' : ' <span class="badge b-err">停用</span>') +
+        '<div class="muted">' + h(b.bundleId) + ' · ' + b.itemCount + ' 種商品</div>' +
+        '<div class="muted" style="font-size:14px;overflow-wrap:anywhere">' + h(b.summary) + '</div>' +
+        (b.problems ? '<span class="badge b-err">有 ' + b.problems + ' 項商品已停用</span> ' : '') + (b.short ? '<span class="badge b-warn">' + b.short + ' 項庫存不足</span>' : '') +
+        '</div><span class="chev">›</span></button>').join('') + '</div>';
+  };
+  $('bgo').onclick = run;
+  $('bq').onkeydown = e => { if (e.key === 'Enter') run(); };
+  $('bst').onchange = run;
+  $('bscan').onclick = async () => {
+    const v = await scanOnce('掃描商品組合 QR Code', '或輸入組合ID，例如 B001'); if (!v) return;
+    const s = String(v).trim().toUpperCase().replace(/\s+/g, '');
+    const id = isBundleQr(s) ? s.slice(BUNDLE_QR_PREFIX.length) : BUNDLE_ID_RE.test(s) ? s : null;
+    if (!id) { feedback(false); return flash('err', '不是商品組合的 QR Code', isCustomerQr(s) ? '這是客戶的 QR Code' : '請掃描 SPA-SET- 開頭的組合 QR Code', 2400); }
+    feedback(true); bundleDetail(id);
+  };
+  run();
+}
+
+function bundleItemState(it) {
+  if (it.missing || it.active === false) return ['err', '商品已停用，銷貨時不會帶入'];
+  if (Number(it.stock) <= 0) return ['err', '缺貨，銷貨時不會帶入'];
+  if (Number(it.stock) < it.quantity) return ['warn', '庫存不足（需要 ' + it.quantity + '）'];
+  return null;
+}
+
+async function bundleDetail(id) {
+  ppane('<div class="card center"><div class="spinner"></div></div>');
+  const r = await api('bundleDetail', { bundleId: id });
+  if (!$('ppane')) return; // 載入期間已離開此頁
+  if (!r.ok) { ppane('<div class="alert err">' + h(errText(r)) + '</div><button class="btn secondary" data-act="ptab" data-arg="bundle">回組合列表</button>'); return; }
+  const b = BUN.current = r.data;
+  const kv = (k, v) => '<div class="kv"><div class="k">' + k + '</div><div class="v">' + v + '</div></div>';
+  ppane('<div class="card"><div class="row"><div class="grow"><div style="font-size:22px;font-weight:800">🎁 ' + h(b.name) + '</div>' +
+    '<div class="muted">' + h(b.bundleId) + '</div></div>' + (b.active ? '<span class="badge b-ok">啟用中</span>' : '<span class="badge b-err">已停用</span>') + '</div>' +
+    '<div style="margin-top:10px">' + kv('商品', b.itemCount + ' 種，共 ' + b.items.reduce((n, i) => n + i.quantity, 0) + ' 件') +
+    (b.note ? kv('備註', h(b.note)) : '') + kv('建立', h(b.createdAt || '—') + ' ' + h(b.createdBy)) +
+    (b.updatedAt ? kv('最後修改', h(b.updatedAt) + ' ' + h(b.updatedBy)) : '') + '</div></div>' +
+    '<div class="card"><h3>組合內容</h3>' + b.items.map(it => {
+      const st = bundleItemState(it);
+      return '<div class="line"><div class="row"><div class="grow"><b>' + h(it.name) + '</b><div class="muted">' + h(it.productId) + (it.spec ? ' · ' + h(it.spec) : '') + '</div>' +
+        (st ? '<div style="color:var(--' + st[0] + ');font-size:14px">' + h(st[1]) + '</div>' : '') + '</div>' +
+        '<div style="text-align:right;flex:none"><b style="font-size:20px">× ' + h(it.quantity) + '</b><div class="muted">庫存 ' + h(it.stock) + ' ' + h(it.unit || '') + '</div></div></div></div>';
+    }).join('') + '</div>' +
+    '<div class="card center"><h3 style="text-align:left">QR Code</h3><div id="print-area"><div class="label-box"><img src="' + qrDataUrl(b.qrCode) + '" alt="商品組合 QR Code">' +
+    '<div class="n">🎁 ' + h(b.name) + '</div><div class="c">' + h(b.bundleId) + ' · ' + b.itemCount + ' 種商品</div></div></div>' +
+    '<div class="muted" style="margin-top:8px">在「銷貨」刷這個 QR Code，會帶入組合裡的商品</div>' +
+    qrSavedLine(b.qrSaved, canBundle()) + (b.qrFileName ? '<div class="kv" style="text-align:left"><div class="k">圖檔名稱</div><div class="v">' + h(b.qrFileName) + '</div></div>' : '') +
+    '<button class="btn" data-act="bdl">⬇️ 下載 QR Code</button><button class="btn secondary" data-act="print">列印</button>' +
+    (canBundle() ? regenBtn('bundle', b.qrSaved) : '') + '</div>' +
+    '<div class="card">' + (canBundle() ? '<button class="btn" data-act="bedit" style="margin-top:0">✏️ 修改組合</button>' : '') +
+    '<button class="btn secondary" data-act="ptab" data-arg="bundle"' + (canBundle() ? '' : ' style="margin-top:0"') + '>回組合列表</button></div>');
+}
+
+/** 新增（b=null）或修改組合：名稱、商品與數量、備註、啟用／停用 */
+function bundleForm(b) {
+  if (!canBundle()) return ppane('<div class="alert err">沒有「商品組合管理」權限</div>');
+  const edit = !!b;
+  const requestId = uid();
+  BUN.draft = edit ? b.items.map(i => ({ productId: String(i.productId).toUpperCase(), name: i.name, unit: i.unit, quantity: i.quantity, stock: i.stock, active: !i.missing && i.active !== false })) : [];
+  const active0 = edit ? b.active : true;
+  ppane('<div class="card">' + (edit ? '<div class="muted">組合ID</div><div style="font-size:20px;font-weight:800">' + h(b.bundleId) + '</div><div class="muted">組合ID 與 QR Code 不會改變，已印出的標籤照樣能用</div>' : '') +
+    '<label class="f" for="bn">組合名稱 <b style="color:var(--err)">*</b></label><input id="bn" maxlength="60" autocomplete="off" placeholder="例如 舒眠放鬆組" value="' + h(edit ? b.name : '') + '">' +
+    '<label class="f">組合內容 <b style="color:var(--err)">*</b> <span class="muted" style="font-weight:400">最多 20 種商品，每種 1～99</span></label><div id="bitems"></div>' +
+    '<div class="row" style="margin-top:10px"><input id="bpi" class="grow" maxlength="60" placeholder="輸入商品ID或名稱" autocomplete="off"><button class="btn small" id="bpadd">加入</button></div>' +
+    '<div id="bpick"></div><button class="btn secondary" id="bpscan">📷 掃商品 QR Code 加入</button>' +
+    '<label class="f" for="bnote">備註（選填）</label><input id="bnote" maxlength="200" autocomplete="off" value="' + h(edit ? b.note || '' : '') + '">' +
+    '<label class="switch"><span>啟用<div class="muted" id="baText">' + (active0 ? '銷貨時可以刷這個組合' : '停用中：銷貨時不能使用') + '</div></span><input id="ba" type="checkbox"' + (active0 ? ' checked' : '') + '></label>' +
+    '<div id="berr"></div><button class="btn" id="bsave">' + (edit ? '儲存修改' : '建立組合並產生 QR Code') + '</button>' +
+    '<button class="btn secondary" ' + (edit ? 'data-act="bdetail" data-arg="' + h(b.bundleId) + '"' : 'data-act="ptab" data-arg="bundle"') + '>取消</button></div>');
+  renderDraft();
+  $('ba').onchange = () => { $('baText').textContent = $('ba').checked ? '銷貨時可以刷這個組合' : '停用中：銷貨時不能使用'; };
+  const addTyped = () => { const v = $('bpi').value.trim(); if (!v) return; const r = draftAdd(v, false); if (r.ok) $('bpi').value = ''; };
+  $('bpadd').onclick = addTyped;
+  $('bpi').onkeydown = e => { if (e.key === 'Enter') addTyped(); };
+  $('bpscan').onclick = () => scanContinuous('組合：掃描要加入的商品', raw => draftAdd(raw, false, true)).then(renderDraft);
+  const showErr = m => { feedback(false); $('berr').innerHTML = '<div class="alert err" style="margin-top:12px">' + h(m) + '</div>'; };
+  const save = async allowDup => {
+    document.querySelectorAll('#bitems input[data-bdraft]').forEach(el => draftSet(Number(el.dataset.bdraft), el.value, true));
+    const name = $('bn').value.replace(/\s+/g, ' ').trim();
+    $('berr').innerHTML = '';
+    if (!name) return showErr('請輸入組合名稱');
+    if (!BUN.draft.length) return showErr('請至少加入一個商品');
+    if (BUN.draft.length > 20) return showErr('一個組合最多 20 種商品');
+    const off = BUN.draft.filter(i => !i.active);
+    if (off.length) return showErr('已停用的商品不能放在組合裡，請先刪除：' + off.map(i => i.name).join('、'));
+    const body = { name, items: BUN.draft.map(i => ({ productId: i.productId, quantity: i.quantity })), active: $('ba').checked, note: $('bnote').value.trim() };
+    if (edit) body.bundleId = b.bundleId;
+    if (allowDup) body.allowDuplicateName = true;
+    $('bsave').disabled = true; $('bsave').textContent = '儲存中…';
+    const r = await api(edit ? 'bundleUpdate' : 'bundleCreate', body, { requestId: allowDup ? uid() : requestId });
+    $('bsave').disabled = false; $('bsave').textContent = edit ? '儲存修改' : '建立組合並產生 QR Code';
+    if (!r.ok) {
+      if (r.code === 'DUPLICATE_NAME') {
+        $('berr').innerHTML = '<div class="alert warn" style="margin-top:12px">' + h(r.message) + '<br><span style="font-weight:400">名稱相同容易刷錯，確定要' + (edit ? '儲存' : '建立') + '嗎？</span>' +
+          '<div style="margin-top:10px"><button class="btn small" id="bdup">仍要' + (edit ? '儲存' : '建立') + '</button></div></div>';
+        $('bdup').onclick = () => save(true);
+        return;
+      }
+      return showErr(errText(r));
+    }
+    feedback(true);
+    if (edit) toast(r.data.changed && r.data.changed.length ? '✓ 已更新：' + r.data.changed.join('、') : '沒有變更', 'ok');
+    else toast('✓ 已建立組合 ' + r.data.bundleId + (r.data.qrSaved ? '，QR Code 已存到雲端硬碟' : ''), 'ok', 3500);
+    bundleDetail(r.data.bundleId);
+  };
+  $('bsave').onclick = () => save(false);
+  if (!edit) $('bn').focus();
+}
+
+function renderDraft() {
+  const el = $('bitems'); if (!el) return;
+  if (!BUN.draft.length) { el.innerHTML = '<div class="muted" style="padding:8px 0">還沒有商品：輸入商品ID／名稱，或掃商品 QR Code 加入</div>'; return; }
+  el.innerHTML = BUN.draft.map((it, i) => {
+    const warn = !it.active ? '<div style="color:var(--err);font-size:14px">已停用，請刪除</div>'
+      : Number(it.stock) <= 0 ? '<div style="color:var(--err);font-size:14px">目前缺貨</div>'
+      : Number(it.stock) < it.quantity ? '<div style="color:var(--warn);font-size:14px">庫存只剩 ' + h(it.stock) + '</div>' : '';
+    return '<div class="line"><div class="row"><div class="grow"><b>' + h(it.name) + '</b><div class="muted">' + h(it.productId) + ' · 庫存 ' + h(it.stock) + ' ' + h(it.unit || '') + '</div>' + warn + '</div>' +
+      '<div class="qty"><button data-act="bqty" data-arg="' + i + ':-1">−</button><input inputmode="numeric" value="' + it.quantity + '" data-bdraft="' + i + '"><button data-act="bqty" data-arg="' + i + ':1">＋</button></div>' +
+      '<button class="btn small secondary" data-act="bdel" data-arg="' + i + '" style="margin:0 0 0 6px;flex:none" aria-label="刪除">✕</button></div></div>';
+  }).join('');
+}
+function draftQty(i, d) { const it = BUN.draft[i]; if (!it) return; it.quantity = Math.max(1, Math.min(99, it.quantity + d)); renderDraft(); }
+function draftSet(i, v, quiet) { const it = BUN.draft[i]; if (!it) return; const n = parseInt(v, 10); it.quantity = Math.max(1, Math.min(99, n || 1)); if (!quiet) setTimeout(renderDraft, 0); }
+/** 加入商品：商品ID或 QR 直接加入（已在清單就 +1）；輸入名稱時列出符合的商品讓使用者點選 */
+function draftAdd(raw, picked, fromScan) {
+  const pick = $('bpick'); if (pick) pick.innerHTML = '';
+  if (isBundleQr(raw)) { feedback(false); return { ok: false, msg: '組合裡不能再放組合' }; }
+  if (isCustomerQr(raw)) { feedback(false); return { ok: false, msg: '這是客戶的 QR Code，請掃商品' }; }
+  const id = normalize(raw);
+  const p = id ? localProduct(id) : null;
+  if (!p) {
+    if (fromScan || picked) { feedback(false); return { ok: false, msg: '找不到商品（或商品已停用）：' + String(raw).slice(0, 40) }; }
+    const q = String(raw).trim().toLowerCase();
+    const hits = S.products.filter(x => String(x.name || '').toLowerCase().indexOf(q) >= 0 || String(x.productId).toLowerCase().indexOf(q) >= 0).slice(0, 8);
+    if (!hits.length) { feedback(false); toast('找不到符合的商品：' + String(raw).slice(0, 40), 'err'); return { ok: false }; }
+    if (pick) pick.innerHTML = '<div class="muted" style="margin-top:8px">點選要加入的商品：</div>' + hits.map(x =>
+      '<button class="cust-item" data-act="bpick" data-arg="' + h(String(x.productId).toUpperCase()) + '"><div class="grow" style="flex:1;min-width:0"><b>' + h(x.name) + '</b><div class="muted">' + h(x.productId) +
+      (x.spec ? ' · ' + h(x.spec) : '') + ' · 庫存 ' + h(x.stock) + '</div></div><span class="chev">＋</span></button>').join('');
+    return { ok: false };
+  }
+  const pid = String(p.productId).toUpperCase();
+  const it = BUN.draft.find(x => x.productId === pid);
+  if (it) it.quantity = Math.min(99, it.quantity + 1);
+  else {
+    if (BUN.draft.length >= 20) { feedback(false); toast('一個組合最多 20 種商品', 'err'); return { ok: false, msg: '一個組合最多 20 種商品' }; }
+    BUN.draft.push({ productId: pid, name: p.name, unit: p.unit, quantity: 1, stock: p.stock, active: true });
+  }
+  feedback(true); renderDraft();
+  const q = (it || BUN.draft[BUN.draft.length - 1]).quantity;
+  if (!fromScan) toast('✓ 已加入 ' + p.name + ' × ' + q, 'ok');
+  return { ok: true, msg: p.name + ' × ' + q };
 }
 
 // ─────────────── 新增商品 ───────────────
